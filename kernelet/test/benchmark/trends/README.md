@@ -12,3 +12,5 @@ the shared host uses CPUs 0–7 and 48–55; the benchmark pool and its SMT sibl
 measured systems use this pool. Smaller workloads use its prefix, and the actual
 CPU assignment is saved in each workload's `host_cpus` field. Update the CPU list
 when the host's runner assignments change.
+
+The CI image pins a prebuilt upstream Linux kernel from the `benchmark-linux` branch. CI builds the Kernelet host with the shared benchmark config fragment and checks the resulting config against the published reference. To refresh the baseline, run `make -C kernelet benchmark-linux-baseline` and publish the plain kernel and both resolved configs. Pin the new commit and checksums in the Dockerfile.
