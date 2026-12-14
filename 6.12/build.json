@@ -1,0 +1,13 @@
+{
+  "version": "6.12.0",
+  "arch": "x86_64",
+  "source": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz",
+  "source_sha256": "b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb",
+  "build": "make -C kernelet benchmark-linux-baseline",
+  "development_image": "asterinas/kernelet@sha256:98d1f3eee0abf84ddd0cf7e2218813b69e3fc6137668dc616bd5c756a9aef702",
+  "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "config_difference": {
+    "CONFIG_KERNELET": "Defined by the carrier hooks patch",
+    "CONFIG_PREEMPT_NOTIFIERS": "Selected by CONFIG_KERNELET"
+  }
+}
