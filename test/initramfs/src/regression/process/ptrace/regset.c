@@ -36,6 +36,57 @@ static pid_t start_tracee(void)
 	return pid;
 }
 
+FN_TEST(syscall_number_replacement)
+{
+	SKIP_TEST_IF(read_yama_scope() == YAMA_SCOPE_NO_ATTACH);
+	pid_t tracer_pid = getpid();
+	const unsigned long skipped_result = 0x12345;
+
+	for (int skip = 0; skip < 2; skip++) {
+		pid_t pid = TEST_SUCC(fork());
+		if (pid == 0) {
+			CHECK(ptrace(PTRACE_TRACEME, 0, 0, 0));
+			CHECK(raise(SIGSTOP));
+			CHECK_WITH(syscall(SYS_getpid),
+				   _ret == (skip ? skipped_result :
+						   tracer_pid));
+			_exit(0);
+		}
+
+		int status;
+		TEST_RES(waitpid(pid, &status, 0),
+			 _ret == pid && WIFSTOPPED(status) &&
+				 WSTOPSIG(status) == SIGSTOP);
+		TEST_SUCC(ptrace(PTRACE_SETOPTIONS, pid, 0,
+				 PTRACE_O_TRACESYSGOOD));
+		TEST_SUCC(ptrace(PTRACE_SYSCALL, pid, 0, 0));
+		TEST_RES(waitpid(pid, &status, 0),
+			 _ret == pid && WIFSTOPPED(status) &&
+				 WSTOPSIG(status) == (SIGTRAP | 0x80));
+
+		struct user_regs_struct regs;
+		TEST_RES(ptrace(PTRACE_GETREGS, pid, 0, &regs),
+			 regs.orig_rax == SYS_getpid);
+		// Change only orig_rax when replacing the syscall. RAX is a
+		// separate result register, including for a skipped syscall.
+		regs.orig_rax = skip ? -1UL : SYS_getppid;
+		if (skip)
+			regs.rax = skipped_result;
+		TEST_SUCC(ptrace(PTRACE_SETREGS, pid, 0, &regs));
+		TEST_SUCC(ptrace(PTRACE_SYSCALL, pid, 0, 0));
+		TEST_RES(waitpid(pid, &status, 0),
+			 _ret == pid && WIFSTOPPED(status) &&
+				 WSTOPSIG(status) == (SIGTRAP | 0x80));
+		TEST_RES(ptrace(PTRACE_GETREGS, pid, 0, &regs),
+			 regs.rax == (skip ? skipped_result : tracer_pid));
+		TEST_SUCC(ptrace(PTRACE_CONT, pid, 0, 0));
+		TEST_RES(waitpid(pid, &status, 0),
+			 _ret == pid && WIFEXITED(status) &&
+				 WEXITSTATUS(status) == 0);
+	}
+}
+END_TEST()
+
 FN_TEST(regset_prstatus_read_write)
 {
 	SKIP_TEST_IF(read_yama_scope() == YAMA_SCOPE_NO_ATTACH);

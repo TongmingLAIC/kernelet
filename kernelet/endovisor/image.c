@@ -325,6 +325,36 @@ done:
 	return 0;
 }
 
+// Validate the CPU-local template before allocating any per-vCPU copies.
+static int klet_image_cpu_local(struct klet_kind *kind)
+{
+	u64 start = U64_MAX, end = U64_MAX;
+	const struct klet_image_segment *seg;
+	unsigned int i;
+
+	for (i = 0; i < kind->nr_relocs; i++) {
+		const struct klet_image_reloc *r = &kind->relocs[i];
+
+		if (r->offset ==
+		    kind->entry_offset +
+			    offsetof(struct klet_entry_table, cpu_local_start))
+			start = r->addend;
+		if (r->offset ==
+		    kind->entry_offset +
+			    offsetof(struct klet_entry_table, cpu_local_end))
+			end = r->addend;
+	}
+	if (start == U64_MAX || end == U64_MAX || end < start ||
+	    !IS_ALIGNED(start, PAGE_SIZE) || end - start > KLET_CPU_LOCAL_MAX)
+		return -ENOEXEC;
+	seg = klet_image_segment(kind, start, end - start + 1);
+	if (!seg || !(seg->flags & PF_W))
+		return -ENOEXEC;
+	kind->cpu_local_offset = start;
+	kind->cpu_local_size = end - start;
+	return 0;
+}
+
 // Validate entry pointers before any sandbox maps or executes the image.
 static int klet_image_entry(struct klet_kind *kind)
 {
@@ -334,6 +364,7 @@ static int klet_image_entry(struct klet_kind *kind)
 		offsetof(struct klet_entry_table, kernelet_entry),
 		offsetof(struct klet_entry_table, vcpu_entry),
 		offsetof(struct klet_entry_table, virq_entry),
+		offsetof(struct klet_entry_table, reclaim_entry),
 	};
 	unsigned int i, j;
 	u32 unsupported;
@@ -375,7 +406,7 @@ static int klet_image_entry(struct klet_kind *kind)
 		if (!found)
 			return -ENOEXEC;
 	}
-	return 0;
+	return klet_image_cpu_local(kind);
 }
 
 // Validate a PIE and allocate immutable backing pages for the kind's lifetime.

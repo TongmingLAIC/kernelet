@@ -3,6 +3,7 @@
 #ifndef YAMA_PTRACE_SCOPE_H
 #define YAMA_PTRACE_SCOPE_H
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +18,12 @@
 
 static inline __attribute__((unused)) int read_yama_scope(void)
 {
-	int fd = CHECK(open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY));
+	int fd =
+		CHECK_WITH(open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY),
+			   _ret >= 0 || errno == ENOENT);
+	/* Yama is optional; an absent sysctl imposes no Yama restriction. */
+	if (fd < 0 && errno == ENOENT)
+		return YAMA_SCOPE_DISABLED;
 	char buf[32] = { 0 };
 	ssize_t nread = CHECK(read(fd, buf, sizeof(buf) - 1));
 	CHECK(close(fd));

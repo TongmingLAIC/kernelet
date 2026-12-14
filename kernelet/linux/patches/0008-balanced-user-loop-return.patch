@@ -1,0 +1,134 @@
+kernelet: pair nonreturning syscall handoffs with the original entry CALL
+
+--- a/arch/x86/entry/common.c
++++ b/arch/x86/entry/common.c
+@@ -93,6 +93,13 @@
+ 		    (unsigned long)(long)nr == regs->orig_ax) {
+ 			const struct carrier_event_hooks *hooks = READ_ONCE(current->carrier_hooks);
+ 
++			if (hooks->on_syscall_64_direct && READ_ONCE(hooks->direct_syscall_ready)) {
++				// No C continuation is needed for this prepared carrier entry.
++				asm volatile("jmp kernelet_dispatch_syscall_64"
++					     : : "D"(regs), "S"((long)nr), "d"(hooks),
++					         "c"(hooks->on_syscall_64_direct) : "memory");
++				__builtin_unreachable();
++			}
+ 			if (hooks->on_syscall_64 && hooks->on_syscall_64(regs, nr, hooks))
+ 				nr = -1;
+ 			else
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -119,6 +119,9 @@
+ 	CLEAR_BRANCH_HISTORY
+ 
+ 	call	do_syscall_64		/* returns with IRQs disabled */
++#ifdef CONFIG_KERNELET
++SYM_INNER_LABEL(kernelet_syscall_return, SYM_L_GLOBAL)
++#endif
+ 
+ 	/*
+ 	 * Try to use SYSRET instead of IRET if we're returning to
+@@ -171,14 +174,32 @@
+ 
+ #ifdef CONFIG_KERNELET
+ // Discard the completed hook stack and build exit work below its pt_regs.
++// RDI=regs, RSI=number, RDX=hooks, RCX=nonreturning module hook.
++// The C entry's frame is abandoned. A fake return slot preserves SysV alignment
++// without adding an unmatched CALL to the return predictor.
++SYM_CODE_START(kernelet_dispatch_syscall_64)
++	UNWIND_HINT_UNDEFINED
++	movq %rcx, %rax
++	leaq .Lkernelet_direct_returned(%rip), %r11
++	pushq %r11
++	JMP_NOSPEC rax
++.Lkernelet_direct_returned:
++	UNWIND_HINT_UNDEFINED
++	REACHABLE
++	ud2
++SYM_CODE_END(kernelet_dispatch_syscall_64)
++
+ SYM_CODE_START(kernelet_return_to_user)
+ 	UNWIND_HINT_FUNC
+ 	movq %rdi, %rsp
+ 	UNWIND_HINT_REGS
+ 	call kernelet_prepare_user_return
+-	testb %al, %al
+-	jz swapgs_restore_regs_and_return_to_usermode
+-	jmp syscall_return_via_sysret
++	// Resume exactly after entry_SYSCALL_64's CALL do_syscall_64. The prepared
++	// AL value still selects Linux's ordinary SYSRET/IRET path at that label.
++	UNWIND_HINT_UNDEFINED
++	leaq kernelet_syscall_return(%rip), %r11
++	pushq %r11
++	RET
+ SYM_CODE_END(kernelet_return_to_user)
+ #endif
+ 
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -48,6 +48,11 @@
+ 	// `nr` is the sign-extended syscall number already read by Linux.
+ 	bool (*on_syscall_64)(struct pt_regs *regs, long nr,
+ 			      const struct carrier_event_hooks *hooks);
++	// Published only for a validated, bound user-loop return.
++	bool direct_syscall_ready;
++	// Entered by a tail jump after normal Linux entry preparation.
++	void __noreturn (*on_syscall_64_direct)(struct pt_regs *regs, long nr,
++					     const struct carrier_event_hooks *hooks);
+ };
+ 
+ /*
+--- a/tools/objtool/check.c
++++ b/tools/objtool/check.c
+@@ -175,6 +175,21 @@
+ 
+ 	/* add_jump_destinations() sets insn_call_dest(insn) for sibling calls. */
+ 	return (is_static_jump(insn) && insn_call_dest(insn));
++}
++
++/* These nonreturning entry stubs discard the caller's C stack. Their own
++ * unwind hints begin a new stack protocol, rather than a sibling C frame.
++ * Do not extend this exemption to ordinary noreturn C functions.
++ */
++static bool is_stack_discard_call(struct instruction *insn)
++{
++	struct symbol *dest = insn_call_dest(insn);
++
++	if (!dest || dest->bind != STB_GLOBAL)
++		return false;
++	return !strcmp(dest->name, "kernelet_dispatch_syscall_64") ||
++	       !strcmp(dest->name, "kernelet_return_to_user") ||
++	       !strcmp(dest->name, "klet_enter_user_loop_direct");
+ }
+ 
+ /*
+@@ -285,6 +300,9 @@
+ 	func_for_each_insn(file, func, insn) {
+ 		if (is_sibling_call(insn)) {
+ 			struct instruction *dest = insn->jump_dest;
++
++			if (is_stack_discard_call(insn))
++				continue;
+ 
+ 			if (!dest)
+ 				/* sibling call to another file */
+@@ -3559,7 +3577,8 @@
+ 				 struct instruction *insn,
+ 				 struct insn_state *state)
+ {
+-	if (insn_func(insn) && has_modified_stack_frame(insn, state)) {
++	if (insn_func(insn) && has_modified_stack_frame(insn, state) &&
++	    !is_stack_discard_call(insn)) {
+ 		WARN_INSN(insn, "sibling call from callable instruction with modified stack frame");
+ 		return 1;
+ 	}
+--- a/tools/objtool/noreturns.h
++++ b/tools/objtool/noreturns.h
+@@ -28,6 +28,7 @@
+ NORETURN(ex_handler_msr_mce)
+ NORETURN(hlt_play_dead)
+ NORETURN(hv_ghcb_terminate)
++NORETURN(kernelet_dispatch_syscall_64)
+ NORETURN(kernelet_return_to_user)
+ NORETURN(klet_enter_user_loop_direct)
+ NORETURN(klet_return_on_linux_stack)

@@ -1,0 +1,101 @@
+--- a/arch/x86/entry/common.c
++++ b/arch/x86/entry/common.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/kernelet.h>
+ #include <linux/sched.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/entry-common.h>
+@@ -72,6 +73,8 @@
+ 	return false;
+ }
+ 
++static __always_inline bool syscall_can_sysret(struct pt_regs *regs);
++
+ /* Returns true to return using SYSRET, or false to use IRET */
+ __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
+ {
+@@ -87,7 +90,11 @@
+ 
+ 	instrumentation_end();
+ 	syscall_exit_to_user_mode(regs);
+-
++	return syscall_can_sysret(regs);
++}
++
++static __always_inline bool syscall_can_sysret(struct pt_regs *regs)
++{
+ 	/*
+ 	 * Check that the register state is valid for using SYSRET to exit
+ 	 * to userspace.  Otherwise use the slower but fully capable IRET
+@@ -128,6 +135,23 @@
+ 	/* Use SYSRET to exit to userspace */
+ 	return true;
+ }
++#ifdef CONFIG_KERNELET
++// Complete the entry whose hook transferred execution to the kernelet.
++// A resume hook has already completed syscall-specific exit work.
++__visible noinstr bool kernelet_prepare_user_return(struct pt_regs *regs, bool syscall)
++{
++	if (syscall) {
++		syscall_exit_to_user_mode(regs);
++	} else {
++		local_irq_disable();
++		irqentry_exit_to_user_mode(regs);
++	}
++	return syscall_can_sysret(regs);
++}
++
++extern void kernelet_return_to_user(struct pt_regs *regs, bool syscall);
++EXPORT_SYMBOL_GPL(kernelet_return_to_user);
++#endif
+ #endif
+ 
+ #if defined(CONFIG_X86_32) || defined(CONFIG_IA32_EMULATION)
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -168,6 +168,19 @@
+ 	ANNOTATE_NOENDBR
+ 	int3
+ SYM_CODE_END(entry_SYSCALL_64)
++
++#ifdef CONFIG_KERNELET
++// Discard the completed hook stack and build exit work below its pt_regs.
++SYM_CODE_START(kernelet_return_to_user)
++	UNWIND_HINT_FUNC
++	movq %rdi, %rsp
++	UNWIND_HINT_REGS
++	call kernelet_prepare_user_return
++	testb %al, %al
++	jz swapgs_restore_regs_and_return_to_usermode
++	jmp syscall_return_via_sysret
++SYM_CODE_END(kernelet_return_to_user)
++#endif
+ 
+ /*
+  * %rdi: prev task
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -13,6 +13,8 @@
+ #define _LINUX_KERNELET_H
+ 
+ struct pt_regs;
++void kernelet_return_to_user(struct pt_regs *regs, bool syscall) __noreturn;
++bool kernelet_prepare_user_return(struct pt_regs *regs, bool syscall);
+ 
+ struct carrier_event_hooks {
+ 	/*
+--- a/tools/objtool/noreturns.h
++++ b/tools/objtool/noreturns.h
+@@ -28,6 +28,9 @@
+ NORETURN(ex_handler_msr_mce)
+ NORETURN(hlt_play_dead)
+ NORETURN(hv_ghcb_terminate)
++NORETURN(kernelet_return_to_user)
++NORETURN(klet_enter_user_loop_direct)
++NORETURN(klet_return_on_linux_stack)
+ NORETURN(klet_resume_saved_stack)
+ NORETURN(kthread_complete_and_exit)
+ NORETURN(kthread_exit)

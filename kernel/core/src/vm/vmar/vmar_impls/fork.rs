@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(not(feature = "kernelet"))]
+use ostd::mm::vm_space::VmQueriedItem;
 use ostd::{
-    mm::{
-        CachePolicy, PageFlags,
-        tlb::TlbFlushOp,
-        vm_space::{CursorMut, VmQueriedItem},
-    },
+    mm::{CachePolicy, PageFlags, tlb::TlbFlushOp, vm_space::CursorMut},
     task::disable_preempt,
 };
 
@@ -78,6 +76,14 @@ impl Vmar {
 /// `size`. The destination range starts from `dst`'s current position.
 ///
 /// The number of physical frames copied is returned.
+#[cfg(feature = "kernelet")]
+fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) -> usize {
+    dst.copy_from(src, size, |flags: &mut PageFlags, _: &mut CachePolicy| {
+        *flags -= PageFlags::W;
+    })
+}
+
+#[cfg(not(feature = "kernelet"))]
 fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) -> usize {
     let start_va = src.virt_addr();
     let end_va = start_va + size;

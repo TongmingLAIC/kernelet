@@ -65,6 +65,9 @@ pub mod prelude;
 pub mod process;
 mod sched;
 pub mod security;
+#[cfg(feature = "sync-bench")]
+#[path = "../../../kernelet/test/benchmark/sync/bench.rs"]
+mod sync_bench;
 mod syscall;
 mod thread;
 mod time;

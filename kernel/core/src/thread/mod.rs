@@ -12,6 +12,8 @@ use ostd::{
 };
 
 use self::{kernel_thread::AsKernelThread, stats::CONTEXT_SWITCH_COUNTER};
+#[cfg(feature = "kernelet")]
+use crate::process::posix_thread::AsPosixThread;
 use crate::{
     prelude::*,
     sched::{SchedAttr, SchedPolicy},
@@ -33,11 +35,14 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
     let Some(task) = Task::current() else {
         return;
     };
-    let Some(thread_local) = task.as_thread_local() else {
-        return;
-    };
-
-    thread_local.supp_user_context().before_schedule(irq_guard);
+    #[cfg(feature = "kernelet")]
+    if let Some(posix_thread) = task.as_posix_thread() {
+        posix_thread.before_schedule(irq_guard);
+    }
+    #[cfg(not(feature = "kernelet"))]
+    if let Some(thread_local) = task.as_thread_local() {
+        thread_local.supp_user_context().before_schedule(irq_guard);
+    }
 }
 
 fn post_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
@@ -48,12 +53,19 @@ fn post_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
         .add_on_cpu(CpuId::current_racy(), 1);
 
     let task = Task::current().unwrap();
+    #[cfg(feature = "kernelet")]
+    if let Some(posix_thread) = task.as_posix_thread() {
+        posix_thread.after_schedule(irq_guard);
+        return;
+    }
+    #[cfg(not(feature = "kernelet"))]
     if let Some(thread_local) = task.as_thread_local() {
-        let vmar = thread_local.vmar().borrow();
-        if let Some(vmar) = vmar.as_ref() {
-            vmar.vm_space().activate(irq_guard)
+        if let Some(vmar) = thread_local.vmar().as_ref() {
+            vmar.vm_space().activate(irq_guard);
         }
-    } else if let Some(vmar) = task
+        return;
+    }
+    if let Some(vmar) = task
         .as_kernel_thread()
         .and_then(|kernel_thread| kernel_thread.vmar())
     {
@@ -159,7 +171,7 @@ impl Thread {
     /// Joins the execution of the thread.
     ///
     /// This method will return after the thread exits.
-    #[cfg_attr(not(ktest), expect(dead_code))]
+    #[cfg_attr(not(any(ktest, feature = "sync-bench")), expect(dead_code))]
     #[track_caller]
     pub(crate) fn join(&self) {
         while !self.is_exited() {

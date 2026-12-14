@@ -29,6 +29,7 @@ use crate::{
     },
     prelude::*,
     process::LockedHeap,
+    thread::Thread,
     vm::{
         page_cache::{CachePage, Vmo, VmoCommitError, VmoMapMode},
         perms::VmPerms,
@@ -858,20 +859,42 @@ impl VmMapping {
             PageFlags::from(perms) - PageFlags::W
         };
 
-        let preempt_guard = disable_preempt();
         let range = self.range();
-        let mut cursor = vm_space.cursor_mut(&preempt_guard, &range).unwrap();
-
-        let op = |flags: &mut PageFlags, _cache: &mut CachePolicy| *flags = new_flags;
-        while cursor.virt_addr() < range.end {
-            if let Some(va) = cursor.protect_next(range.end - cursor.virt_addr(), op) {
-                cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
-            } else {
-                break;
+        let mut start = range.start;
+        // Limit the mapped entries processed between scheduling points. The caller
+        // retains the sleeping Vmar write lock (and any reverse-map mutex),
+        // so faults and mapping changes cannot race with a partial update.
+        // Count entries instead of address windows, so sparse mappings can
+        // skip empty subtrees and huge mappings need not be split at a batch edge.
+        const PROTECT_BATCH_ENTRIES: usize = 512;
+        while start < range.end {
+            {
+                let preempt_guard = disable_preempt();
+                let mut cursor = vm_space
+                    .cursor_mut(&preempt_guard, &(start..range.end))
+                    .unwrap();
+                let op = |flags: &mut PageFlags, _cache: &mut CachePolicy| *flags = new_flags;
+                for _ in 0..PROTECT_BATCH_ENTRIES {
+                    if cursor.virt_addr() >= range.end {
+                        break;
+                    }
+                    if let Some(va) = cursor.protect_next(range.end - cursor.virt_addr(), op) {
+                        cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
+                    } else {
+                        break;
+                    }
+                }
+                cursor.flusher().dispatch_tlb_flush();
+                cursor.flusher().sync_tlb_flush();
+                start = cursor.virt_addr();
+            }
+            // Release the cursor, its range lock, and both preemption guards
+            // before entering the scheduler. Other threads may still block on
+            // the Vmar lock until this whole operation finishes.
+            if start < range.end {
+                Thread::yield_now();
             }
         }
-        cursor.flusher().dispatch_tlb_flush();
-        cursor.flusher().sync_tlb_flush();
 
         Self { perms, ..self }
     }

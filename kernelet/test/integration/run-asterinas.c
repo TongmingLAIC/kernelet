@@ -292,6 +292,35 @@ static void stop(struct instance *s)
 	s->console = NULL;
 }
 
+// Reject malformed local templates before starting any carrier.
+static void test_local_image_rejection(void)
+{
+	static const char *const paths[] = {
+		"/local-unaligned.image",
+		"/local-reversed.image",
+		"/local-text.image",
+	};
+
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+		struct klet_kind_register reg = {
+			.image_fd = open(paths[i], O_RDONLY | O_CLOEXEC),
+		};
+		require_sys(reg.image_fd >= 0, "open malformed local image");
+		snprintf(reg.name, sizeof(reg.name), "local-invalid-%zu", i);
+		int registered = ioctl(system_fd, KLET_KIND_REGISTER, &reg);
+		int error = errno;
+		close(reg.image_fd);
+		if (registered >= 0)
+			require_sys(ioctl(system_fd, KLET_KIND_UNREGISTER,
+					  &(__u32){ registered }) == 0,
+				    "unregister unexpectedly accepted image");
+		expect(registered < 0 && error == ENOEXEC,
+		       "malformed CPU-local image %s returned %d, errno %d",
+		       paths[i], registered, error);
+	}
+	sandbox_say("PASS invalid CPU-local templates rejected");
+}
+
 int main(void)
 {
 	struct instance *first = &instances[0], *second = &instances[1];
@@ -299,6 +328,7 @@ int main(void)
 	sandbox_who = "ASTER-TEST";
 	expect(atexit(cleanup) == 0, "could not register fixture cleanup");
 	system_fd = open_system();
+	test_local_image_rejection();
 	kind = register_kind(system_fd, "asterinas", "/asterinas.image");
 	join_cgroup("/sys/fs/cgroup/aster-test");
 	launch(first);

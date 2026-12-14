@@ -369,5 +369,13 @@ fn reap_zombie_child(
     kernel_time += child_process.prof_clock().kernel_clock().read_time();
     reaped_children_stats.lock().add(user_time, kernel_time);
 
+    // Reaping ends pidfd visibility independently of retained Arc references.
+    child_process.status().set_reaped();
+    drop(child_group_mut);
+    drop(pid_table);
+    child_process
+        .pidfile_pollee
+        .notify(crate::events::IoEvents::HUP);
+
     child_process.status().exit_code()
 }

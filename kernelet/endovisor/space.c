@@ -19,8 +19,8 @@
  * VM_IO | VM_PFNMAP area, fall back to it).
  *
  * A carrier runs the threads of more than one tenant process, so the address
- * space it is in is not its own: on its way to user mode it adopts the one its
- * virtual CPU has activated (klet_space_adopt), with the patch's
+ * space it is in is not its own: vm_activate immediately adopts the one its
+ * virtual CPU activates (klet_space_adopt), with the patch's
  * kernelet_switch_mm(), and when it dies it goes back to its own empty one
  * (klet_leave_space).
  */
@@ -364,6 +364,10 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	struct mm_struct *mm;
 	struct file *file;
 	unsigned int i;
+	unsigned long area_start = 0, area_end = 0;
+	u64 root = 0;
+	const char *mm_owner = "n/a";
+	bool log_creation;
 	int err;
 
 	mutex_lock(&inst->spaces_lock);
@@ -404,7 +408,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 
 	sp->inst = inst;
 	sp->id = i + 1;
-	sp->mm = mm;
+	WRITE_ONCE(sp->mm, mm);
 	sp->file = file;
 	sp->dying = false;
 	sp->rec = &inst->space_recs[i];
@@ -416,7 +420,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 		pr_err("kernelet: vm_create: cannot make the area: %d\n", err);
 		fput(file);
 		mmput(mm);
-		sp->mm = NULL;
+		WRITE_ONCE(sp->mm, NULL);
 		sp->file = NULL;
 		mutex_unlock(&inst->spaces_lock);
 		return -KLET_NOMEM;
@@ -434,18 +438,23 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	atomic_set(&sp->users, 1); /* the space's own reference */
 	smp_store_release(&sp->live, true);
 	KSTAT_INC(inst, spaces);
+	// Destruction may drop the last `mm` reference as soon as we unlock.
+	// Snapshot the diagnostic under the lock and print only owned values.
+	log_creation = atomic64_read(&inst->mem_stats->spaces) <= 4;
+	if (log_creation) {
+		root = READ_ONCE(sp->rec->root_paddr);
+		area_start = sp->start;
+		area_end = sp->end;
+#ifdef CONFIG_MEMCG
+		mm_owner = READ_ONCE(mm->owner) ? "a task" : "none";
+#endif
+	}
 	mutex_unlock(&inst->spaces_lock);
 
-	if (atomic64_read(&inst->mem_stats->spaces) <= 4)
+	if (log_creation)
 		pr_info("kernelet: space %u created: root %#llx, area [%#lx, %#lx), its own inode, mm owner %s\n",
-			sp->id, sp->rec->root_paddr, sp->start, sp->end,
-#ifdef CONFIG_MEMCG
-			READ_ONCE(mm->owner) ? "a task" : "none"
-#else
-			"n/a"
-#endif
-		);
-	return sp->id;
+			i + 1, root, area_start, area_end, mm_owner);
+	return i + 1;
 }
 
 /*
@@ -492,8 +501,9 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	for (i = 0; i < inst->nr_vcpus; i++) {
 		struct klet_carrier *v = inst->vcpus[i];
 
-		if (v && READ_ONCE(v->vrec.space) == sp->id)
-			WRITE_ONCE(v->vrec.space, 0);
+		// Do not erase an activation of a different space racing this teardown.
+		if (v)
+			cmpxchg(&v->vrec->space, (u64)sp->id, 0);
 	}
 	spin_unlock(&inst->lock);
 
@@ -501,7 +511,7 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 		klet_space_zap_all(sp);
 
 	WRITE_ONCE(sp->rec->root_paddr, 0);
-	sp->mm = NULL;
+	WRITE_ONCE(sp->mm, NULL);
 	sp->file = NULL;
 	/*
 	 * The endovisor's reference. A carrier that still has this mm adopted keeps
@@ -536,15 +546,11 @@ s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id)
  * handler, with interrupts off. */
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id)
 {
-	struct klet_space *sp;
-
-	if (id != 0) {
-		sp = klet_space_get(c->inst, id);
-		if (!sp)
-			return -KLET_INVALID;
-		klet_space_put(sp);
-	}
-	WRITE_ONCE(c->vrec.space, id);
+	// Adopt on the Linux service stack, within the guest activation transaction.
+	// An old mm's last-user teardown must not block the guest's IRQ guard.
+	if (klet_space_adopt(c, id))
+		return -KLET_INVALID;
+	WRITE_ONCE(c->vrec->space, id);
 	return 0;
 }
 
@@ -630,6 +636,18 @@ int klet_space_adopt(struct klet_carrier *c, u64 id)
 
 	if (id == 0)
 		return 0; /* no space activated: nothing to adopt */
+	if (id > c->inst->nr_spaces)
+		return -ENOENT;
+	sp = &c->inst->spaces[id - 1];
+	// The slot array lives until all carriers have exited.
+	// An already adopted `mm` is pinned by this task's own `mm_users` reference,
+	// so a destroyed and reused slot cannot have the same `mm` pointer.
+	// No slot payload is dereferenced after this check.
+	// Destruction may revoke the mapping after either this check or the
+	// slow path's final put; neither path pins mappings through user execution.
+	if (current->mm && smp_load_acquire(&sp->live) &&
+	    READ_ONCE(sp->mm) == current->mm)
+		return 0;
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -ENOENT;
@@ -642,14 +660,14 @@ int klet_space_adopt(struct klet_carrier *c, u64 id)
 		c->cur_mm = sp->mm;
 		atomic_inc(&c->inst->n.mm_switches);
 		if (old && old != sp->mm)
-			mmput(old);
+			mmput_async(old);
 		/*
 		 * The carrier's blank mm is dropped at its first adoption: it is
 		 * owned by the carrier, and nothing may outlive its owner.
 		 */
 		old = xchg(&c->blank_mm, NULL);
 		if (old)
-			mmput(old);
+			mmput_async(old);
 	}
 	klet_space_put(sp);
 	return 0;
@@ -852,6 +870,81 @@ s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot)
 	return 1;
 }
 
+// Applies a bounded batch while retaining one space reference and VMA lock.
+// Each descriptor is snapshotted before validation; a failed entry stops the
+// batch and returns its completed prefix so frame ownership remains countable.
+s64 klet_do_vm_update_batch(struct klet_carrier *c, u64 id,
+			    const struct klet_vm_update *entries, u64 count,
+			    u64 operation)
+{
+	struct vm_area_struct *vma;
+	struct klet_space *sp;
+	u64 done = 0;
+	s64 err = -KLET_INVALID;
+
+	if (count > KLET_VM_UPDATE_BATCH_MAX ||
+	    (operation != KLET_VM_BATCH_MAP &&
+	     operation != KLET_VM_BATCH_PROTECT))
+		return err;
+	if (!count)
+		return 0;
+	if (!entries || (u64)entries + count * sizeof(*entries) < (u64)entries)
+		return err;
+	sp = klet_space_get(c->inst, id);
+	if (!sp)
+		return err;
+	vma = klet_space_lock_area(sp);
+	if (!vma) {
+		klet_space_put(sp);
+		return err;
+	}
+	if (operation == KLET_VM_BATCH_MAP)
+		KSTAT_INC(c->inst, map_batches);
+	else
+		KSTAT_INC(c->inst, protect_batches);
+
+	for (; done < count; done++) {
+		struct klet_vm_update entry;
+		struct klet_pte_ctx ctx = { .done = false };
+
+		if (copy_from_kernel_nofault(&entry, &entries[done],
+					     sizeof(entry))) {
+			err = -EFAULT;
+			break;
+		}
+		err = -KLET_INVALID;
+		if (entry.reserved || (entry.va & ~PAGE_MASK) ||
+		    entry.va < sp->start || entry.va >= sp->end)
+			break;
+		err = klet_prot_to_pgprot(entry.prot, &ctx.prot);
+		if (err)
+			break;
+		if (operation == KLET_VM_BATCH_MAP) {
+			KSTAT_INC(c->inst, maps);
+			klet_test_sleep(entry.prot);
+			err = klet_space_insert(sp, vma, entry.va, entry.paddr,
+						ctx.prot);
+		} else {
+			KSTAT_INC(c->inst, protects);
+			err = klet_space_ptes(sp->mm, entry.va, PAGE_SIZE,
+					      klet_pte_protect, &ctx);
+			if (!err && !ctx.done)
+				err = -KLET_INVALID;
+			if (!err)
+				KSTAT_INC(c->inst, protected_);
+		}
+		if (err)
+			break;
+	}
+	if (operation == KLET_VM_BATCH_MAP)
+		atomic64_add(done, &c->inst->mem_stats->batch_maps);
+	else
+		atomic64_add(done, &c->inst->mem_stats->batch_protects);
+	mmap_read_unlock(sp->mm);
+	klet_space_put(sp);
+	return done ? (s64)done : err;
+}
+
 /* ------------------------------------------------------------------ */
 /* vm_flush: synchronous, never sleeps                                */
 /* ------------------------------------------------------------------ */
@@ -907,7 +1000,7 @@ s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected)
 	struct klet_space *sp;
 	unsigned long flags;
 
-	if (READ_ONCE(c->vrec.irq_off))
+	if (READ_ONCE(c->vrec->irq_off))
 		return -KLET_STATE; /* the sleeping contract */
 	if (stripe >= KLET_SPACE_LOCK_WORDS)
 		return -KLET_INVALID;

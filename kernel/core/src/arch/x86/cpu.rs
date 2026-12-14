@@ -37,6 +37,10 @@ impl LinuxAbi for UserContext {
         self.rax()
     }
 
+    fn syscall_num_after_ptrace(&self, orig_ret: Option<usize>) -> Option<usize> {
+        orig_ret
+    }
+
     fn syscall_ret(&self) -> usize {
         self.rax()
     }
@@ -54,6 +58,18 @@ impl LinuxAbi for UserContext {
             self.r8(),
             self.r9(),
         ]
+    }
+
+    fn syscall_arg(&self, index: usize) -> usize {
+        match index {
+            0 => self.rdi(),
+            1 => self.rsi(),
+            2 => self.rdx(),
+            3 => self.r10(),
+            4 => self.r8(),
+            5 => self.r9(),
+            _ => unreachable!("a syscall has at most six arguments"),
+        }
     }
 }
 
@@ -121,8 +137,13 @@ macro_rules! copy_gp_regs {
 
 impl SigContext {
     pub(crate) fn copy_user_regs_to(&self, dst: &mut UserContext) {
-        let gp_regs = dst.general_regs_mut();
-        copy_gp_regs!(self, gp_regs);
+        {
+            #[cfg(feature = "kernelet")]
+            let mut gp_regs = dst.general_regs_mut();
+            #[cfg(not(feature = "kernelet"))]
+            let gp_regs = dst.general_regs_mut();
+            copy_gp_regs!(self, gp_regs);
+        }
         dst.set_rflags(
             (dst.rflags() & !SIGRETURN_RFLAGS_MASK) | (self.rflags & SIGRETURN_RFLAGS_MASK),
         );

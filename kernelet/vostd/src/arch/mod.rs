@@ -14,3 +14,7 @@ pub use crate::time::read_tsc;
 pub fn tsc_freq() -> u64 {
     crate::time::tsc_khz() * 1000
 }
+
+#[path = "../../../../ostd/src/arch/x86/bench_counter.rs"]
+mod bench_counter;
+pub use bench_counter::read_tsc_ordered;

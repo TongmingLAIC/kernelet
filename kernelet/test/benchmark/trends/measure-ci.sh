@@ -18,7 +18,8 @@ options=(--rm --privileged --cgroupns=host --device /dev/kvm
     -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
     -e RUNNER_NAME -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
 jq -r '"Measurement plan: " + (.workloads | length | tostring) + " workloads on " + (.systems | join(", "))' evidence/run.json
-docker run "${options[@]}" "$image" bash -ec '
+mask=$(jq -r 'join(",")' kernelet/test/benchmark/trends/host-cpus.json)
+docker run "${options[@]}" --cpuset-cpus "$mask" "$image" bash -ec '
     git config --global --add safe.directory /root/asterinas
     echo "Building OSDK for this run"
     make install_osdk

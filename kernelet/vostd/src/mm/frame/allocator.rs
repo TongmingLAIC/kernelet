@@ -35,6 +35,13 @@ struct Grant {
 
 impl Grant {
     fn index(&self, paddr: Paddr) -> Option<usize> {
+        // Contiguous grant pages have the same physical and metadata offset.
+        // Check the exact address before accepting this shortcut; a fragmented
+        // grant still uses the sorted array lookup below.
+        let candidate = paddr.checked_sub(self.paddrs[0])? / mm::PAGE_SIZE;
+        if self.paddrs.get(candidate) == Some(&paddr) {
+            return Some(candidate);
+        }
         self.paddrs.binary_search(&paddr).ok()
     }
 }
@@ -46,7 +53,7 @@ fn grant() -> &'static Grant {
 }
 
 pub(super) fn metadata<M: AnyFrameMeta>(frame: &Frame<M>) -> &ErasedMetadata {
-    let slot = &grant().info[grant().index(frame.paddr).unwrap()].metadata;
+    let slot = &grant().info[frame.index].metadata;
     // SAFETY: the caller's counted reference keeps the metadata alive.
     unsafe { (&*slot.get()).as_deref().unwrap() }
 }
@@ -139,67 +146,68 @@ pub(crate) unsafe fn init(paddrs: &'static [Paddr]) {
     });
 }
 
-/// The frame's reference count, or `None` for an address outside the grant.
-pub(super) fn refcount(paddr: Paddr) -> Option<u32> {
-    grant()
-        .index(paddr)
-        .map(|i| grant().info[i].refs.load(Ordering::Acquire))
+/// Finds the stable metadata slot of a physical address in the grant.
+pub(super) fn index(paddr: Paddr) -> Option<usize> {
+    grant().index(paddr)
 }
 
-pub(super) fn inc_ref(paddr: Paddr) {
-    let i = grant()
-        .index(paddr)
-        .expect("inc_ref of a frame outside the grant");
-    let old = grant().info[i].refs.fetch_add(1, Ordering::Relaxed);
-    assert!(
-        (1..=i32::MAX as u32).contains(&old),
-        "invalid frame reference count at {:#x}",
-        paddr
-    );
+/// Returns the physical address of a validated metadata slot.
+pub(super) fn paddr(index: usize) -> Paddr {
+    grant().paddrs[index]
+}
+
+/// Returns the reference count of a validated metadata slot.
+pub(super) fn refcount(index: usize) -> u32 {
+    grant().info[index].refs.load(Ordering::Acquire)
+}
+
+pub(super) fn inc_ref(index: usize) {
+    let old = grant().info[index].refs.fetch_add(1, Ordering::Relaxed);
+    if !(1..=i32::MAX as u32).contains(&old) {
+        // A caught panic must not let repeated increments wrap the count.
+        crate::panic::abort();
+    }
 }
 
 /// Where each frame's reference was last taken back from a page table, for
 /// the report of a reference dropped twice.
-pub(super) fn note_from_raw(paddr: Paddr, at: &'static core::panic::Location<'static>) {
-    if let Some(i) = grant().index(paddr) {
-        grant().info[i]
-            .last_from_raw
-            .store(at as *const _ as *mut _, Ordering::Relaxed);
-    }
+pub(super) fn note_from_raw(index: usize, at: &'static core::panic::Location<'static>) {
+    grant().info[index]
+        .last_from_raw
+        .store(at as *const _ as *mut _, Ordering::Relaxed);
 }
 
 /// Releases a counted reference to a grant frame.
 ///
 /// # Safety
 ///
-/// The caller must own the reference being released and must never use it again.
-pub(super) unsafe fn dec_ref(paddr: Paddr) {
-    let Some(i) = grant().index(paddr) else {
-        return;
-    };
-    let old = grant().info[i].refs.fetch_sub(1, Ordering::Release);
+/// The caller must own the reference to this metadata slot and must never
+/// use it again after releasing it.
+pub(super) unsafe fn dec_ref(index: usize) {
+    let old = grant().info[index].refs.fetch_sub(1, Ordering::Release);
     if old == 0 {
-        let at = grant().info[i].last_from_raw.load(Ordering::Relaxed);
+        let at = grant().info[index].last_from_raw.load(Ordering::Relaxed);
         if at.is_null() {
             panic!(
                 "a reference dropped on a free frame {:#x} (never taken back from a table)",
-                paddr
+                paddr(index)
             );
         }
         // SAFETY: only `&'static Location`s are stored.
         let at = unsafe { &*at };
         panic!(
             "a reference dropped on a free frame {:#x}; last taken back from a table at {}",
-            paddr, at
+            paddr(index),
+            at
         );
     }
     if old == 1 {
         core::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: No handle remains. Keep the bitmap slot allocated until
         // the destructor finishes, as it may allocate more frames.
-        drop(unsafe { (&mut *grant().info[i].metadata.get()).take() });
+        drop(unsafe { (&mut *grant().info[index].metadata.get()).take() });
         let mut free = grant().free.lock();
-        free.give_back(i);
+        free.give_back(index);
         IN_USE.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -284,7 +292,7 @@ impl FrameAllocOptions {
         if self.zeroed {
             zero(paddr, 1);
         }
-        let frame = Frame::from_raw_unchecked(paddr);
+        let frame = Frame::from_index(index);
         install_metadata(&grant().info[index], metadata)?;
         Ok(frame)
     }

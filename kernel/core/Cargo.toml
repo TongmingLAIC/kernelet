@@ -81,6 +81,7 @@ riscv.workspace = true
 loongArch64.workspace = true
 
 [features]
+sync-bench = ["vostd?/cpu-local-test"]
 default = ["native", "cvm_guest"]
 kernelet = [
     "aster-bigtcp/kernelet",

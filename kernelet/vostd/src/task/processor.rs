@@ -7,24 +7,17 @@
 //! 1. A task switch reports a quiescent state to the shared OSTD RCU monitor.
 //! 2. "Local IRQs" are this virtual CPU's virtual interrupts, so the guard that
 //!    `switch_to_task` forgets and `after_switching_to` releases is the vCPU's
-//!    mask depth. It is also, through the mirror, the host's preemption count,
-//!    which means the context switch itself is protected from the host
-//!    descheduling the carrier halfway through — for free, and for the same
-//!    reason OSTD wanted interrupts off there.
+//!    mask depth. Linux may pause this carrier during the switch without
+//!    executing another guest task on the same vCPU.
 //! 3. `after_switching_to` also tells the endovisor which kernelet stack an
-//!    upcall may now be pushed onto, and closes the window in which
-//!    [`super::scheduler`] lets nothing preempt this vCPU into scheduling
-//!    again.
+//!    upcall may now be pushed onto. The transferred IRQ guard is released
+//!    only after task ownership and the new stack bounds are published.
 
 use alloc::sync::Arc;
 use core::{ptr::NonNull, sync::atomic::Ordering};
 
-use super::{Task, POST_SCHEDULE_HANDLER, PRE_SCHEDULE_HANDLER};
-use crate::{
-    arch::task::{context_switch, first_context_switch},
-    cpu_local_cell,
-    irq::DisabledLocalIrqGuard,
-};
+use super::Task;
+use crate::{arch::task, cpu_local_cell, irq::DisabledLocalIrqGuard};
 
 cpu_local_cell! {
     /// The `Arc<Task>` (cast by `Arc::into_raw`) that is the current task.
@@ -49,14 +42,10 @@ pub(super) fn current_task() -> Option<NonNull<Task>> {
 ///
 /// # Panics
 ///
-/// Panics if called while holding a guard.
+/// Panics if a guard other than the scheduler's transferred IRQ guard is live.
 #[track_caller]
-pub(super) fn switch_to_task(next_task: Arc<Task>) {
-    super::atomic_mode::assert_quiescent();
-    // SAFETY: No RCU reader can survive a switch. Each reader disables preemption.
-    unsafe { crate::sync::finish_grace_period() };
-
-    let irq_guard = crate::irq::disable_local();
+pub(super) fn switch_to_task(next_task: Arc<Task>, irq_guard: DisabledLocalIrqGuard) {
+    super::atomic_mode::assert_switch_entry();
 
     before_switching_to(&next_task, &irq_guard);
 
@@ -80,13 +69,13 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
     } else {
         // SAFETY: we have exclusive access to the next context, which is either
         // correctly initialised or written by a previous `context_switch`.
-        unsafe { first_context_switch(next_task_ctx_ptr) };
+        unsafe { task::first_context_switch(next_task_ctx_ptr) };
         unreachable!("`first_context_switch` should never return");
     };
 
     // SAFETY: as above for both contexts.
     unsafe {
-        context_switch(next_task_ctx_ptr, current_task_ctx_ptr);
+        task::context_switch(next_task_ctx_ptr, current_task_ctx_ptr);
     }
 
     // SAFETY: the task was just switched back to.
@@ -94,7 +83,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
 }
 
 fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {
-    if let Some(handler) = PRE_SCHEDULE_HANDLER.get() {
+    crate::arch::cpu::context::release_current_frame(irq_guard);
+    if let Some(handler) = super::PRE_SCHEDULE_HANDLER.get() {
         handler(irq_guard);
     }
 
@@ -108,7 +98,6 @@ fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
-        crate::early_println!("kernelet: switching to a task already running in the foreground");
         core::hint::spin_loop();
     }
 }
@@ -136,29 +125,19 @@ pub(super) unsafe fn after_switching_to() {
         None
     };
 
-    // Tell the endovisor which stack the upcall may be pushed onto now.
+    // Publish both task-owned stacks before any new ordinary upcall can enter.
     if let Some(task) = current_task() {
         // SAFETY: the pointer is the current task, alive until it is switched away.
-        let base = unsafe { task.as_ref() }.kstack.base_vaddr();
-        crate::vcpu::publish_stack_limit(base);
+        let task = unsafe { task.as_ref() };
+        crate::vcpu::publish_task_stacks(task.kstack.base_vaddr(), task.irq_stack.base_vaddr());
     }
 
-    if let Some(handler) = POST_SCHEDULE_HANDLER.get() {
+    if let Some(handler) = super::POST_SCHEDULE_HANDLER.get() {
         handler(&irq_guard);
     }
 
-    // The scheduling decision that brought this task here has been carried
-    // out; preemption may decide again.
-    super::scheduler::end_resched_window();
-
+    crate::arch::cpu::context::bind_current_frame(&irq_guard);
+    crate::user::publish_current_loop(&irq_guard);
     drop(irq_guard);
-
     drop(prev);
-
-    // A preemption the window stopped: its upcall consumed its interrupt, so
-    // neither the unmask above nor the next guard drop, which deliver only what
-    // is pending, would act on it before the next upcall, a watch period later.
-    if super::scheduler::take_deferred() {
-        super::scheduler::might_preempt();
-    }
 }

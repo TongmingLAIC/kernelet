@@ -27,6 +27,8 @@ use crate::{
 };
 
 mod monitor;
+
+pub(crate) use monitor::Callbacks;
 pub mod non_null;
 
 /// A Read-Copy Update (RCU) cell for sharing a pointer between threads.
@@ -493,6 +495,9 @@ impl<T: Send + 'static> RcuDrop<T> {
     /// immediately, which is not sound. Therefore, the caller must forget the
     /// [`PanicGuard`] after it ensures that the value will be dropped at the
     /// correct time.
+    // Shared with vOSTD, which has no native frame allocator. An expectation
+    // would be unfulfilled in native OSTD, where this method is used.
+    #[allow(dead_code, clippy::allow_attributes)]
     pub(crate) unsafe fn into_inner(slot: RcuDrop<T>) -> (T, PanicGuard) {
         let mut slot = ManuallyDrop::new(slot);
         let panic_guard = PanicGuard::new();
@@ -525,7 +530,8 @@ impl<T: Send + 'static> Drop for RcuDrop<T> {
 ///
 /// This function is called when the current grace period on current CPU is
 /// finished. If this CPU is the last CPU to finish the current grace period,
-/// it takes all the current callbacks and invokes them.
+/// it takes all the current callbacks and dispatches them through the backend.
+/// Native OSTD invokes them here; vOSTD queues them for a schedulable worker.
 ///
 /// # Safety
 ///

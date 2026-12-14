@@ -29,6 +29,25 @@ machine beneath them. The book explains vOSTD in [The kernelet ABI](../book/src/
 [Sharing a processor politely](../book/src/design/sharing-a-processor-politely.md),
 and [What vOSTD adds on top](../book/src/design/what-vostd-adds-on-top.md).
 
+## CPU-local experiment
+
+This worktree uses experimental ABI 65551. A fixed Linux GS window aliases a
+page-aligned vCPU record followed by the image's CPU-local cell template. Integer
+operations use single GS-relative instructions. Generic copies recover the
+original stable backing pointer and exclude local interrupt reentry. The host
+remaps the alias and flushes all local PCIDs at each carrier switch. FS stays
+available for user TLS; ordinary syscall entry no longer changes it merely for
+CPU-local access. Borrowable objects retain their per-vCPU slot arrays.
+
+Guest guards record atomic mode without changing Linux's preemption count.
+Guest kernel task switches occur at explicit scheduling points and ordinary
+virtual-interrupt return when no guard is held; user execution remains
+preemptible. User entry and quiescent-state boundaries validate guard ownership
+instead of maintaining a separate spin-lock count. The scheduler revalidates a
+pending preemption request inside its IRQ-protected transaction. This is
+experimental code: low-stack delivery, forced upcall migration and application
+performance still need validation.
+
 ## How it is built
 
 Never on its own: the top-level `make image` builds it together with one
@@ -47,7 +66,7 @@ endovisor's pool hands out.
 | `Cargo.toml` | the crate and its OSTD-compatible dependencies, including the panic unwinder | 5 |
 | `src/lib.rs` | the crate root; `kernelet_entry` (vCPU 0) and `vcpu_entry` (the others) | 6, 11 |
 | `src/abi.rs` | the image ABI: `BootArgs`, `Services`, `EntryTable`, `VcpuRec`, `SpaceRec`, `MemStats`, `kernelet_entry_table` | 6 |
-| `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), the mirror of the guard depth into Linux's preemption count, the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, yield, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | 9, 11, 12, 13 |
+| `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), guest-local guard accounting without Linux preemption mirroring, the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, yield, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | 9, 11, 12, 13 |
 | `src/klet.rs` | not OSTD API: the counters the tests read, and the test hook that makes `vm_map` sleep | 16, 17 |
 | `src/console.rs` | `println!`, line-buffered onto the `log_write` service | 6 |
 | `src/panic.rs`, `src/panic_dispatch.rs` | OSTD's shared panic API and the dispatcher to the kernel's handler; abort stops the sandbox | 14 |
@@ -87,3 +106,10 @@ endovisor's pool hands out.
 | `src/mm/rcu.rs` | the grace period before an unmapped frame is freed | 16 |
 | `src/mm/tlb.rs` | `TlbFlusher`, dispatched as `vm_flush` | 16 |
 | `src/mm/page_prop.rs` | page flags and mapping properties shared with OSTD | 15 |
+
+
+ABI 65543 adds `vcpu_reclaim(id)` and a cache-only asynchronous `reclaim_entry`. The host posts a coalescing request and kicks the target; absent or invalid vCPUs are ignored, and the caller never waits. The watch redirects only the running owner in guest image text, outside host services, with `cache_busy == 0` and no active maintenance entry. The entry saves architectural state, preserves ordinary IRQ/guard state, releases one free-cache snapshot and returns without scheduling or ordinary IRQ callbacks. An active maintenance entry excludes both asynchronous entry types.
+
+`cache_busy` covers each cache borrow and every detached snapshot until its actual host frees complete. Local nested operations restore the prior busy state. No live allocation changes ownership. Requests arriving during a release remain for a later pass. Each carrier preallocates a private 256 KiB maintenance stack from the accounted stack pool. The host places RIP, CS, RFLAGS, RSP and SS at its top; the entry saves general registers, clears DF for Rust and returns with IRETQ. Both upcall types are excluded while SP remains in that stack, including after the guest clears active. Maintenance no longer requires 32 KiB of free task stack; ordinary virtual IRQ delivery still does. A busy cache, a blocked host service or Linux scheduling can defer delivery. The legacy IDT return contract requires CONFIG_X86_FRED=n; FRED and kernel shadow-stack support require a separate protocol. It does not yet guarantee completion before the final allocation attempt or a wall-clock response bound. Images and modules from ABI 65542 or earlier are incompatible. The stack pool reserves two stacks per carrier in addition to max_tasks; failed creation, detach and lifeline cleanup return the maintenance stack before the pool can be destroyed.
+
+Each guest Task owns a normal stack and a separate 256 KiB interrupt stack in this prototype. Interrupt frames may remain suspended across guest switches and migration. The host excludes ordinary reentry while SP remains on the interrupt stack, including IRETQ restoration; bootstrap shares its carrier maintenance stack without scheduling from interrupt return. The normal stack still needs 16 KiB for Linux interrupt entry. The real 24 KiB low-stack probe passes with a 32 KiB-threshold negative control; forced migration and restoration-tail validation remain pending.

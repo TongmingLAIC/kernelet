@@ -1,0 +1,74 @@
+kernelet: forward validated hooks and classic64 numbers without rereading syscall_work
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -25,7 +25,7 @@
+ 	 * included, and Linux's own dispatch is skipped entirely.  Returns
+ 	 * false to let Linux dispatch the call as for any other task.
+ 	 */
+-	bool (*on_syscall)(struct pt_regs *regs);
++	bool (*on_syscall)(struct pt_regs *regs, const struct carrier_event_hooks *hooks);
+ 
+ 	/*
+ 	 * Called from exit_to_user_mode_loop(), after the TIF_NOTIFY_RESUME
+@@ -44,6 +44,10 @@
+ 	 * them alone when it has nothing to do.
+ 	 */
+ 	void (*on_resume)(struct pt_regs *regs);
++	// Classic x86-64 SYSCALL with no ptrace, seccomp or other syscall work.
++	// `nr` is the sign-extended syscall number already read by Linux.
++	bool (*on_syscall_64)(struct pt_regs *regs, long nr,
++			      const struct carrier_event_hooks *hooks);
+ };
+ 
+ /*
+--- a/kernel/entry/common.c
++++ b/kernel/entry/common.c
+@@ -63,7 +63,9 @@
+ 	 * call never becomes a Linux system call at all.
+ 	 */
+ 	if (work & SYSCALL_WORK_KERNELET) {
+-		if (current->carrier_hooks->on_syscall(regs))
++		const struct carrier_event_hooks *hooks = READ_ONCE(current->carrier_hooks);
++
++		if (hooks->on_syscall(regs, hooks))
+ 			return -1L;
+ 	}
+ #endif
+--- a/arch/x86/entry/common.c
++++ b/arch/x86/entry/common.c
+@@ -79,9 +79,32 @@
+ __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
+ {
+ 	add_random_kstack_offset();
++#ifdef CONFIG_KERNELET
++	unsigned long work;
++
++	enter_from_user_mode(regs);
++	instrumentation_begin();
++	local_irq_enable();
++	// Use the same work snapshot for both direct and full generic entry.
++	// Ordinary Linux calls retain one read and one zero-work branch.
++	work = READ_ONCE(current_thread_info()->syscall_work);
++	if (work & SYSCALL_WORK_ENTER) {
++		if (work == SYSCALL_WORK_KERNELET &&
++		    (unsigned long)(long)nr == regs->orig_ax) {
++			const struct carrier_event_hooks *hooks = READ_ONCE(current->carrier_hooks);
++
++			if (hooks->on_syscall_64 && hooks->on_syscall_64(regs, nr, hooks))
++				nr = -1;
++			else
++				nr = syscall_trace_enter(regs, nr, work);
++		} else {
++			nr = syscall_trace_enter(regs, nr, work);
++		}
++	}
++#else
+ 	nr = syscall_enter_from_user_mode(regs, nr);
+-
+-	instrumentation_begin();
++	instrumentation_begin();
++#endif
+ 
+ 	if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
+ 		/* Invalid system call, but still a system call. */

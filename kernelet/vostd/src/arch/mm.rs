@@ -20,11 +20,15 @@ impl PagingConstsTrait for PagingConsts {
 /// Returns what this virtual CPU has activated: the id of a `VmSpace`, or 0.
 ///
 /// Per virtual CPU, exactly as real OSTD's `current_page_table_paddr()` is per
-/// processor: a plain read of the vCPU record, which the activate service wrote.
+/// processor. One GS-relative read selects the current vCPU without keeping a
+/// record pointer across a possible task migration.
 pub(crate) fn current_page_table_paddr() -> Paddr {
     if !crate::vcpu::is_up() {
         return 0;
     }
-    // SAFETY: the field belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(crate::vcpu::vrec().space.get()) as Paddr }
+    // SAFETY: space is an aligned initialized u64 written by the activation service.
+    unsafe {
+        crate::vcpu::local_read_u64::<{ core::mem::offset_of!(crate::abi::VcpuRec, space) }>()
+            as Paddr
+    }
 }

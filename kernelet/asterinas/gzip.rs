@@ -40,9 +40,7 @@ impl<'a> GzipReader<'a> {
     // so every successful extraction has also validated the gzip trailer.
     pub(super) fn finish(mut self) -> io::Result<()> {
         let mut scratch = [0; 512];
-        while !self.done {
-            self.read(&mut scratch)?;
-        }
+        while self.read(&mut scratch)? != 0 {}
         Ok(())
     }
 }

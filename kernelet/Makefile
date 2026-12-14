@@ -69,6 +69,9 @@ ifeq ($(RELEASE_LTO),1)
 IMAGE_PROFILE := release-lto
 endif
 IMAGE_BUILD_ARGS := --manifest-path ../Cargo.toml --no-default-features --features kernelet --crate-type staticlib
+ifeq ($(SYNC_BENCH),1)
+IMAGE_BUILD_ARGS += --features sync-bench
+endif
 else ifndef POC_BUILD
 $(error use make -C poc for teaching kernels)
 endif
@@ -151,21 +154,15 @@ test-runkl-workflow: test-runkl-kernel-cache test-runkl-image-cache test-runkl-w
 
 # --- the Linux patch (the carrier hooks)---------------------------------
 
-# Idempotent: a successful reverse dry-run means the patch is already in. The
-# stamp makes it run once per change of the patch, not once per target.
+# Replay changed series against recorded patch contents before publishing them.
+# The stamp avoids replaying an unchanged series for each target.
 PATCH_STAMP := $(LINUX_DIR)/.carrier-hooks-patch
 
 patch: $(PATCH_STAMP)
 
-$(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
-	@cd $(LINUX_DIR) && \
-	 for patch_file in $(PATCH); do \
-	 if patch -p1 -R --dry-run --silent --force < "$$patch_file" >/dev/null 2>&1; then \
-	   echo "patch: $$patch_file already applied"; \
-	 else \
-	   patch -p1 --force --silent < "$$patch_file" && echo "patch: $$patch_file applied" || exit 1; \
-	 fi; done
-	@touch $@
+$(PATCH_STAMP): $(PATCH) $(CURDIR)/linux/patches linux/apply-patches.py $(LINUX_DIR)/Makefile
+	python3 linux/apply-patches.py --tree "$(LINUX_DIR)" \
+	  --patches "$(CURDIR)/linux/patches" --stamp "$@"
 
 # --- kernel -------------------------------------------------------------
 
@@ -224,7 +221,10 @@ config: $(CONFIG)
 # tree's Module.symvers, and without that modpost cannot resolve even
 # _printk for an out-of-tree module.
 .PHONY: linux-build cache-linux check-linux-config
-.PHONY: test-linux-cache
+.PHONY: test-linux-cache test-linux-patches
+test-linux-patches:
+	python3 -B linux/test-patches.py
+
 test-linux-cache: check-linux-config
 	python3 -B linux/test-cache.py
 
@@ -297,7 +297,13 @@ $(CRATES_STAMP): $(CRATES_LOCK)
 	@mkdir -p $(BUILD) && touch $@
 
 CLANG_FORMAT ?= clang-format
-.PHONY: check-format check-rust-format check-c-format clippy
+.PHONY: format check-format check-rust-format check-c-format clippy
+format: SHELL := /bin/bash
+format: .SHELLFLAGS := -eo pipefail -c
+format:
+	$(CARGO) fmt --all
+	git ls-files -z -- '*.c' '*.h' | xargs -0 -r $(CLANG_FORMAT) -i
+
 check-format: check-rust-format check-c-format
 
 check-rust-format:
@@ -309,8 +315,18 @@ check-c-format:
 	git ls-files -z -- '*.c' '*.h' | xargs -0 -r $(CLANG_FORMAT) --dry-run --Werror
 
 ifndef POC_BUILD
-clippy:
+.PHONY: clippy-poc clippy-asterinas
+clippy: clippy-poc clippy-asterinas
+
+clippy-poc:
 	$(MAKE) -C poc clippy
+
+clippy-asterinas: $(CRATES_STAMP)
+	cd $(CURDIR) && CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
+	  OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) \
+	  $(CARGO) clippy --locked --offline --release --manifest-path ../Cargo.toml \
+	    --no-default-features --features kernelet -p aster-core \
+	    --target $(RUST_TARGET) $(KLET_BUILD_STD) --no-deps -- -D warnings
 endif
 
 # vOSTD and the kernel proper form one self-contained PIE (`ET_DYN`) image.
@@ -408,13 +424,20 @@ ASTER_SRC := test/integration/guest
 ASTER_FIXTURES := $(BUILD)/aster-guest
 ASTER_GUEST_CC ?= $(or $(shell command -v musl-gcc 2>/dev/null),$(firstword $(wildcard /nix/store/*-musl-*/bin/musl-gcc)),$(CC))
 ASTER_BUSYBOX ?=
+.PHONY: responsiveness-bench
+responsiveness-bench: $(BUILD)/benchmark/mprotect
+
+$(BUILD)/benchmark/mprotect: test/benchmark/responsiveness/mprotect.c
+	mkdir -p $(@D)
+	$(ASTER_GUEST_CC) -std=gnu11 -static -no-pie -O2 -s -Wall -Wextra -pthread $< -o $@
+
 ASTER_STAGE := $(BUILD)/stage-aster-test
 ASTER_SERIAL := $(BUILD)/serial-asterinas.log
-ASTER_BINS := $(addprefix $(ASTER_FIXTURES)/,init server foreground local-services)
+ASTER_BINS := $(addprefix $(ASTER_FIXTURES)/,init server foreground local-services local-state syscall-state)
 
 $(ASTER_FIXTURES)/%: $(ASTER_SRC)/%.c $(ASTER_SRC)/test.h
 	mkdir -p $(ASTER_FIXTURES)
-	$(ASTER_GUEST_CC) -std=gnu11 -static -no-pie -Os -s -Wall -Wextra $< -o $@
+	$(ASTER_GUEST_CC) -std=gnu11 -static -no-pie -Os -s -Wall -Wextra -pthread $< -o $@
 
 $(ASTER_FIXTURES)/init: test/integration/fixture.h
 
@@ -433,6 +456,8 @@ asterinas-archives: $(ASTER_BINS) $(GEN_INIT_CPIO)
 	    'file /bin/server $(ASTER_FIXTURES)/server 0755 0 0' \
 	    'file /bin/foreground $(ASTER_FIXTURES)/foreground 0755 0 0' \
 	    'file /bin/local-services $(ASTER_FIXTURES)/local-services 0755 0 0' \
+	    'file /bin/local-state $(ASTER_FIXTURES)/local-state 0755 0 0' \
+	    'file /bin/syscall-state $(ASTER_FIXTURES)/syscall-state 0755 0 0' \
 	    'file /bin/busybox $${busybox} 0755 0 0' \
 	    "file /marker $(ASTER_FIXTURES)/$$marker.marker 0444 0 0" > "$(ASTER_FIXTURES)/$$marker.list"; \
 	  $(GEN_INIT_CPIO) "$(ASTER_FIXTURES)/$$marker.list" > "$(ASTER_FIXTURES)/$$marker.cpio"; \
@@ -444,6 +469,7 @@ stage-asterinas: endovisor-module asterinas-archives $(BUILD)/run-asterinas
 	cp $(ENDOVISOR_KO) $(ASTER_STAGE)/modules/
 	printf '%s\n' endovisor.ko > $(ASTER_STAGE)/modules/order
 	cp $(BUILD)/asterinas.image $(ASTER_STAGE)/asterinas.image
+	python3 test/integration/prepare-local-images.py $(ASTER_STAGE)/asterinas.image $(ASTER_STAGE)
 	cp $(ASTER_FIXTURES)/one.cpio $(ASTER_STAGE)/
 	gzip -N -c $(ASTER_FIXTURES)/two.cpio > $(ASTER_STAGE)/two.cpio.gz
 	cp $(BUILD)/run-asterinas $(ASTER_STAGE)/tests/10-asterinas
@@ -453,7 +479,7 @@ asterinas-test:
 	CARGO="$(CARGO)" test/integration/check-asterinas-backends.sh
 	$(MAKE) run QEMU_CPU="$(QEMU_CPU),+invtsc" STAGE=$(ASTER_STAGE) SERIAL=$(ASTER_SERIAL) \
 	  INITRAMFS=$(BUILD)/aster-host.cpio.gz INITRAMFS_LIST=$(BUILD)/aster-host.list \
-	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image one.cpio two.cpio.gz tests/10-asterinas' \
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image one.cpio two.cpio.gz tests/10-asterinas local-unaligned.image local-reversed.image local-text.image' \
 	  TIMEOUT=$(call boot_timeout,240)
 	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?ASTER-TEST: PASS Asterinas workloads on 1 and 2 vCPUs, isolation and teardown[[:space:]]?' $(ASTER_SERIAL)
 	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?INIT: /tests/10-asterinas exited 0[[:space:]]?' $(ASTER_SERIAL)

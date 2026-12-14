@@ -1,3 +1,17 @@
 # vOSTD mm
 
-The memory subsystem implements guest address spaces, page tables, faults and access to memory through the host backend.
+The memory subsystem implements guest address spaces, page tables, faults and access through the host backend.
+
+`heap.rs` caches up to 32 blocks in each power-of-two size class from 16 to 4096 bytes per vCPU, including the FPU context buffers used by signals and task switching. Backing size and alignment equal the class size, including during early boot. Larger or more strongly aligned requests bypass the cache. A freed block may enter the current vCPU's cache regardless of its allocation CPU. Retained free payload is bounded by 261,632 bytes per vCPU; host bookkeeping and rounding of live allocations cost additional memory. Cached blocks remain charged to the sandbox. Compared with a 1024-byte cache limit, the additional classes can retain 192 KiB more payload per vCPU and increase backing allocation sizes for requests rounded into those classes.
+
+Cache accesses use a short ordinary IRQ mask and a busy token. No mutable cache borrow crosses a host call. Reclamation detaches a bounded snapshot of up to 288 blocks, then synchronously frees it in batches of at most the host ABI's 224-entry limit while retaining the busy token and ordinary IRQ mask. Completion is published only after all batches finish. A full snapshot therefore requires two host calls; idle and allocation-pressure paths drain these caches. No live allocation changes ownership. Other vCPUs' caches are accessed by their owners, never by a remote borrower.
+
+A cache miss first uses `mem_alloc_try`, whose host allocation scope avoids initiating direct reclaim or OOM, including nested heap-table and vmalloc page-table allocation. Failure drains the local cache, requests snapshots from other initialized vCPUs, and waits for their completion tickets. The waiter services incoming maintenance work between waits. If any request is rejected or its owner exits, allocation fails; otherwise one final allocation uses normal host policy even if no cached blocks were available. This permits host reclaim when it is needed, without claiming a wall-clock completion bound.
+
+The independent maintenance entry can reclaim free backing while ordinary guest IRQs are masked, provided cache-busy and stack-ownership checks permit entry. It never schedules guest tasks or invokes general handlers, and preserves the interrupted ordinary IRQ state. Its dedicated stack avoids borrowing the interrupted task's remaining stack headroom. Lifetime, pressure and return-tail interleavings remain important correctness obligations beyond ordinary CI.
+
+`CursorMut::copy_from` clones RAM frame references into a distinct destination space and applies the caller's permission operation to both spaces. It holds both cursor range locks and submits at most 64 maps or protections per synchronous Linux service. Holes remain empty; unreadable mappings use the existing withheld-set path. Permission changes are committed before the corresponding child maps, but the caller must still flush the source TLB and wait for direct-map readers before publishing the child. Each successfully installed mapping takes one frame reference, including a completed prefix if a later update fails.
+
+`frame.rs` stores a stable grant metadata index in each `Frame` handle. Cloning, borrowing, metadata access and reference release use that index directly; raw page-table tokens remain physical addresses and are validated when converted back to handles.
+
+Grant address lookup first tries the physical offset from the first grant page and accepts it only when the indexed address matches exactly. Fragmented grants retain binary search as a fallback.

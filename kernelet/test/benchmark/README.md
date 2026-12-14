@@ -1,5 +1,7 @@
 # Asterinas benchmarks
 
+The [responsiveness experiments](responsiveness/README.md) measure long memory-protection calls and same-CPU timer response, including sparse mappings and permission checks.
+
 ## Comparing Asterinas kernelets, standalone Asterinas and Linux
 
 Setting `BENCHMARK` to a workload selects the workspace's `release-lto`
@@ -122,3 +124,5 @@ git worktree add --detach /tmp/kernelet-history origin/benchmark-data
 python3 kernelet/test/benchmark/trends/build.py /tmp/kernelet-history /tmp/kernelet-site
 python3 -m http.server --directory /tmp/kernelet-site 8000
 ```
+
+The [generic optimization branch inventory](generic-optimizations.md) records the included mechanisms, excluded syscall specialization and validation scope.

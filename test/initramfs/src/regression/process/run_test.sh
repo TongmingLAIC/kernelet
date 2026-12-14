@@ -65,6 +65,7 @@ fi
 
 ./signal/kill
 ./signal/parent_death_signal
+./signal/pending_queue
 ./signal/pidfd_send_signal
 ./signal/rt_sigpending
 ./signal/signal_fd
@@ -86,4 +87,5 @@ fi
 ./pidfd
 ./pidfd_getfd
 ./set_tid_address
+./syscall_dispatch
 ./wait4

@@ -29,6 +29,11 @@ impl RcuMonitor {
         }
     }
 
+    /// Reports a quiescent state on the current CPU.
+    ///
+    /// # Safety
+    ///
+    /// The current CPU must be outside every RCU read-side critical section.
     pub(super) unsafe fn finish_grace_period(&self) {
         // Fast path
         if !self.is_monitoring.load(Relaxed) {
@@ -64,10 +69,9 @@ impl RcuMonitor {
             current_callbacks
         };
 
-        // Invoke the callbacks to notify the completion of GP
-        for f in callbacks {
-            (f)();
-        }
+        // Dispatch only after releasing the monitor lock. The backend chooses
+        // whether callbacks run here or in a schedulable worker.
+        crate::sync::dispatch_rcu_callbacks(callbacks);
     }
 
     pub(super) fn after_grace_period<F>(&self, f: F)
@@ -102,7 +106,7 @@ impl State {
     }
 }
 
-type Callbacks = VecDeque<Box<dyn FnOnce() + Send + 'static>>;
+pub(crate) type Callbacks = VecDeque<Box<dyn FnOnce() + Send + 'static>>;
 
 struct GracePeriod {
     callbacks: Callbacks,

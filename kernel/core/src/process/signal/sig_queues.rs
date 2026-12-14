@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     constants::*,
@@ -15,9 +15,8 @@ use crate::{
 };
 
 pub(crate) struct SigQueues {
-    // The number of pending signals.
-    // Useful for quickly determining if any signals are pending without locking `queues`.
-    count: AtomicUsize,
+    // One bit per nonempty signal-number queue, published under queues' lock.
+    pending: AtomicU64,
     queues: Mutex<Queues>,
     signalfd_pollee: Pollee,
 }
@@ -25,20 +24,27 @@ pub(crate) struct SigQueues {
 impl SigQueues {
     pub(crate) fn new() -> Self {
         Self {
-            count: AtomicUsize::new(0),
+            pending: AtomicU64::new(0),
             queues: Mutex::new(Queues::new()),
             signalfd_pollee: Pollee::new(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.count.load(Ordering::Relaxed) == 0
+        self.pending.load(Ordering::Acquire) == 0
+    }
+
+    /// Returns whether any queued signal is outside the caller's mask.
+    pub(crate) fn has_unblocked(&self, blocked: SigMask) -> bool {
+        self.pending.load(Ordering::Acquire) & !u64::from(blocked) != 0
     }
 
     pub(crate) fn enqueue(&self, signal: Box<dyn Signal>) {
         let mut queues = self.queues.lock();
+        let signum = signal.num();
         if queues.enqueue(signal) {
-            self.count.fetch_add(1, Ordering::Relaxed);
+            let pending = self.pending.load(Ordering::Relaxed) | u64::from(SigSet::from(signum));
+            self.pending.store(pending, Ordering::Release);
             // Avoid holding lock when notifying observers
             drop(queues);
             self.signalfd_pollee.notify(IoEvents::IN);
@@ -47,14 +53,18 @@ impl SigQueues {
 
     pub(crate) fn dequeue(&self, blocked: &SigMask) -> Option<Box<dyn Signal>> {
         // Fast path for the common case of no pending signals
-        if self.is_empty() {
+        if !self.has_unblocked(*blocked) {
             return None;
         }
 
         let mut queues = self.queues.lock();
         let signal = queues.dequeue(blocked);
-        if signal.is_some() {
-            self.count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(signal) = &signal
+            && !queues.has_pending_signal(signal.num())
+        {
+            let pending =
+                self.pending.load(Ordering::Relaxed) & !u64::from(SigSet::from(signal.num()));
+            self.pending.store(pending, Ordering::Release);
         }
         signal
     }
@@ -74,13 +84,16 @@ impl SigQueues {
         sig_dispositions: &SigDispositions,
     ) -> bool {
         let mut queues = self.queues.lock();
-        let (dequeued_signals, has_pending) = queues.has_pending(blocked, sig_dispositions);
-        self.count.fetch_sub(dequeued_signals, Ordering::Relaxed);
+        let (removed, has_pending) = queues.has_pending(blocked, sig_dispositions);
+        if !removed.is_empty() {
+            let pending = self.pending.load(Ordering::Relaxed) & !u64::from(removed);
+            self.pending.store(pending, Ordering::Release);
+        }
         has_pending
     }
 
     pub(in crate::process) fn has_pending_signal(&self, signum: SigNum) -> bool {
-        self.queues.lock().has_pending_signal(signum)
+        self.pending.load(Ordering::Acquire) & u64::from(SigSet::from(signum)) != 0
     }
 
     pub(in crate::process) fn register_signalfd_poller(
@@ -209,8 +222,8 @@ impl Queues {
         &mut self,
         blocked: SigMask,
         sig_dispositions: &SigDispositions,
-    ) -> (usize, bool) {
-        let mut dequeued_signals = 0;
+    ) -> (SigSet, bool) {
+        let mut removed = SigSet::new_empty();
 
         let has_pending = self.std_queues.iter_mut().any(|signal| {
             let Some(signal_ref) = signal.as_ref().map(AsRef::as_ref) else {
@@ -223,7 +236,7 @@ impl Queues {
 
             // Dequeue signals that should be ignored but not blocked.
             if sig_dispositions.will_ignore(signal_ref) {
-                dequeued_signals += 1;
+                removed |= signal_ref.num();
                 *signal = None;
                 return false;
             }
@@ -240,7 +253,7 @@ impl Queues {
 
             // Dequeue signals that should be ignored but not blocked.
             if sig_dispositions.will_ignore(signal.as_ref()) {
-                dequeued_signals += rt_queue.len();
+                removed |= signal.num();
                 rt_queue.clear();
                 return false;
             }
@@ -248,7 +261,7 @@ impl Queues {
             true
         });
 
-        (dequeued_signals, has_pending)
+        (removed, has_pending)
     }
 
     fn has_pending_signal(&self, signum: SigNum) -> bool {

@@ -29,6 +29,14 @@ pub(in crate::process) use util::PtraceEvent;
 use util::StopDeliverySignal;
 pub(crate) use util::{PtraceContRequest, PtraceOptions, PtraceStopResult, PtraceWaitStatus};
 
+/// Whether a syscall boundary returned from an actual ptrace stop.
+#[derive(Clone, Copy)]
+pub(crate) enum SyscallStopResult {
+    NotStopped,
+    Continued,
+    Interrupted,
+}
+
 impl PosixThread {
     /// Returns whether this thread is being traced.
     pub(in crate::process) fn is_traced(&self) -> bool {
@@ -101,16 +109,18 @@ impl PosixThread {
     /// Stops this thread at a syscall-stop if requested by the tracer.
     ///
     /// Returns a [`PtraceStopResult`] indicating why this ptrace-stop ended.
+    #[inline]
     pub(crate) fn ptrace_may_stop_on_syscall(
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
-    ) -> PtraceStopResult {
-        if let Some(status) = self.tracee_status.get() {
-            status.ptrace_may_stop_on_syscall(ctx, user_ctx)
-        } else {
-            PtraceStopResult::NotTraced(None)
+    ) -> SyscallStopResult {
+        if let Some(status) = self.tracee_status.get()
+            && status.syscall_stop_requested.load(Ordering::Acquire)
+        {
+            return status.ptrace_may_stop_on_syscall(ctx, user_ctx);
         }
+        SyscallStopResult::NotStopped
     }
 
     /// Returns whether a clone-family ptrace event would be required for `clone_args`.
@@ -370,6 +380,8 @@ impl PosixThread {
 
 pub(super) struct TraceeStatus {
     is_stopped: AtomicBool,
+    // Published while holding state, before waking a resumed tracee.
+    syscall_stop_requested: AtomicBool,
     state: Mutex<TraceeState>,
 }
 
@@ -377,6 +389,7 @@ impl TraceeStatus {
     pub(super) fn new() -> Self {
         Self {
             is_stopped: AtomicBool::new(false),
+            syscall_stop_requested: AtomicBool::new(false),
             state: Mutex::new(TraceeState::new()),
         }
     }
@@ -391,6 +404,8 @@ impl TraceeStatus {
             return Err(errno!(EPERM, "the thread is already being traced"));
         }
         state.tracer = tracer;
+        self.syscall_stop_requested
+            .store(state.is_tracing_syscall, Ordering::Release);
 
         Ok(())
     }
@@ -410,6 +425,7 @@ impl TraceeStatus {
             }
         }
         state.is_tracing_syscall = false;
+        self.syscall_stop_requested.store(false, Ordering::Release);
         detach_callback(&state);
         self.is_stopped.store(false, Ordering::Relaxed);
     }
@@ -473,18 +489,21 @@ impl TraceeStatus {
         );
     }
 
+    #[cold]
+    #[inline(never)]
     fn ptrace_may_stop_on_syscall(
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
-    ) -> PtraceStopResult {
+    ) -> SyscallStopResult {
         let state = self.state.lock();
 
         let Some(tracer) = state.tracer() else {
-            return PtraceStopResult::NotTraced(None);
+            self.syscall_stop_requested.store(false, Ordering::Release);
+            return SyscallStopResult::NotStopped;
         };
         if !state.is_tracing_syscall {
-            return PtraceStopResult::NotTraced(None);
+            return SyscallStopResult::NotStopped;
         }
 
         let siginfo = util::syscall_stop_siginfo(&state.options, ctx);
@@ -492,7 +511,11 @@ impl TraceeStatus {
         let signal = DequeuedSignal::FromThread(signal);
         let wait_status = PtraceWaitStatus::from_syscall(&state.options);
 
-        self.do_ptrace_stop(state, tracer, signal, wait_status, None, ctx, user_ctx)
+        match self.do_ptrace_stop(state, tracer, signal, wait_status, None, ctx, user_ctx) {
+            PtraceStopResult::Interrupted => SyscallStopResult::Interrupted,
+            PtraceStopResult::Continued(_) => SyscallStopResult::Continued,
+            PtraceStopResult::NotTraced(_) => SyscallStopResult::NotStopped,
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -549,6 +572,7 @@ impl TraceeStatus {
                 state.arch_state = None;
             }
             state.is_tracing_syscall = false;
+            self.syscall_stop_requested.store(false, Ordering::Release);
             self.is_stopped.store(false, Ordering::Relaxed);
             return PtraceStopResult::Interrupted;
         };
@@ -634,6 +658,8 @@ impl TraceeStatus {
         }
 
         state.is_tracing_syscall = matches!(request, PtraceContRequest::Syscall(_));
+        self.syscall_stop_requested
+            .store(state.is_tracing_syscall, Ordering::Release);
 
         self.is_stopped.store(false, Ordering::Relaxed);
 

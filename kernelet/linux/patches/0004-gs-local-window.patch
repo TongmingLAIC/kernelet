@@ -1,0 +1,28 @@
+--- a/arch/x86/include/asm/processor.h
++++ b/arch/x86/include/asm/processor.h
+@@ -411,6 +411,12 @@
+ 	 */
+ 	char		gs_base[40];
+ 	unsigned long	stack_canary;
++#ifdef CONFIG_KERNELET
++	// Preserve the canary offset and reserve page-aligned GS aliases.
++	// Only the current CPU accesses this window; address users retain backing pointers.
++	char kernelet_padding[PAGE_SIZE - 48];
++	char kernelet_window[PAGE_SIZE + (1UL << 20)];
++#endif
+ };
+ 
+ DECLARE_PER_CPU_FIRST(struct fixed_percpu_data, fixed_percpu_data) __visible;
+--- a/arch/x86/kernel/setup_percpu.c
++++ b/arch/x86/kernel/setup_percpu.c
+@@ -132,6 +132,10 @@
+ 	if (pcpu_chosen_fc == PCPU_FC_AUTO && pcpu_need_numa())
+ 		pcpu_chosen_fc = PCPU_FC_PAGE;
+ #endif
++#ifdef CONFIG_KERNELET
++	// The GS window remaps dedicated vmalloc PTEs, never the direct map.
++	pcpu_chosen_fc = PCPU_FC_PAGE;
++#endif
+ 	rc = -EINVAL;
+ 	if (pcpu_chosen_fc != PCPU_FC_PAGE) {
+ 		const size_t dyn_size = PERCPU_MODULE_RESERVE +

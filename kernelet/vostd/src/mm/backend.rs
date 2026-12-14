@@ -11,7 +11,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Paddr, Vaddr};
-use crate::{abi, abi::svc, sync::r2};
+use crate::{abi, abi::svc, sync::execution_requirements};
 
 /// `vm_map` cannot fail on the tree (`vm_space.rs:365`): a page-table page
 /// that cannot be allocated is a kernel panic there, and here it ends the
@@ -38,7 +38,7 @@ fn map_failed(va: Vaddr, paddr: Paddr, err: i64) -> ! {
 #[inline]
 #[track_caller]
 fn sleeping(name: &str) {
-    r2::assert_irqs_enabled(name);
+    execution_requirements::assert_irqs_enabled(name);
     crate::mm::vm_space::retire::drain_if_safe();
 }
 
@@ -112,6 +112,23 @@ impl Backend {
         assert!(r == 1, "vm_protect({:#x}) failed with {}", va, r);
     }
 
+    /// Applies a synchronous batch and returns its completed prefix.
+    pub(crate) fn update_batch(&self, updates: &[abi::VmUpdate], operation: u64) -> usize {
+        if updates.is_empty() {
+            return 0;
+        }
+        sleeping("vm_update_batch");
+        assert!(updates.len() <= abi::VM_UPDATE_BATCH_MAX);
+        // SAFETY: the immutable slice remains live throughout the synchronous
+        // call. Its caller holds both cursor locks and all frame references.
+        let done = unsafe {
+            (svc().vm_update_batch)(self.id, updates.as_ptr(), updates.len() as u64, operation)
+        };
+        assert!(done >= 0, "vm_update_batch failed with {}", done);
+        assert!(done as usize <= updates.len());
+        done as usize
+    }
+
     /// `len == usize::MAX`: everything. Never sleeps.
     pub(crate) fn flush(&self, va: Vaddr, len: usize) {
         let len = if len == usize::MAX {
@@ -124,8 +141,8 @@ impl Backend {
         assert!(r == 0, "vm_flush failed with {}", r);
     }
 
-    /// Makes this the space the current virtual CPU's carrier adopts on its
-    /// way to user mode. Never sleeps.
+    /// Immediately installs this space on the current virtual CPU's carrier.
+    /// Last-user teardown of the previous space is deferred; never sleeps.
     pub(crate) fn activate(&self) {
         // SAFETY: records the vCPU's current space.
         let r = unsafe { (svc().vm_activate)(self.id) };

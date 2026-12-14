@@ -33,7 +33,7 @@ pub struct Context<'a> {
 impl Context<'_> {
     /// Gets the userspace of the current task.
     pub fn user_space(&self) -> CurrentUserSpace<'_> {
-        CurrentUserSpace(self.thread_local.vmar().borrow())
+        CurrentUserSpace(self.thread_local.vmar())
     }
 }
 
@@ -67,7 +67,7 @@ impl<'a> CurrentUserSpace<'a> {
     /// Otherwise, you can use the `current_userspace` macro
     /// to obtain an instance of `CurrentUserSpace` if it will only be used once.
     pub(crate) fn new(thread_local: &'a ThreadLocal) -> Self {
-        let vmar_ref = thread_local.vmar().borrow();
+        let vmar_ref = thread_local.vmar();
         Self(vmar_ref)
     }
 

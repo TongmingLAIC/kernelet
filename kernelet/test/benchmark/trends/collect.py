@@ -69,12 +69,15 @@ def plan(destination, selection):
     sources = ROOT / "test/initramfs/nix/benchmark"
     common_inputs = b"".join(p.read_bytes() for p in sorted(sources.glob("*.nix")))
     host = machine.capture()
+    host_cpus = json.loads((HERE / "host-cpus.json").read_text())
+    if not host_cpus or len(set(host_cpus)) != len(host_cpus) or not set(host_cpus) <= set(host["core_cpus"]):
+        raise ValueError("Configured benchmark CPUs must be available, distinct physical cores")
     jobs = {}
     for name in selection or names:
         definitions = specs(name)
         vcpus = max(s.get("runtime_config", {}).get("smp", 1) for s in definitions.values())
         budget = max(2, vcpus)
-        cpus = host["core_cpus"][:budget]
+        cpus = host_cpus[:budget]
         unsupported = {}
         if len(cpus) < budget:
             reason = f"Needs {budget} distinct host cores, runner offers {len(cpus)}."

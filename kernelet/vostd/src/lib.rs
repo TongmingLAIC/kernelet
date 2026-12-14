@@ -20,9 +20,23 @@
 //! what is virtualized is the machine beneath them. See [`vcpu`].
 
 #![no_std]
-#![feature(allocator_ext, linkage, negative_impls, sync_unsafe_cell)]
+#![allow(incomplete_features)]
+#![feature(
+    allocator_ext,
+    linkage,
+    negative_impls,
+    specialization,
+    sync_unsafe_cell
+)]
 
 extern crate alloc;
+
+// Default prefix for the shared OSTD logging macros in this crate.
+macro_rules! __log_prefix {
+    () => {
+        ""
+    };
+}
 
 pub mod abi;
 pub mod agent_channel;
@@ -83,6 +97,8 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     abi::init_tables(boot, svc);
     let args = &*boot;
     cpu::init(args.nr_vcpus as usize);
+    #[cfg(feature = "cpu-local-test")]
+    cpu::local::test_initial_cells();
     // A vCPU starts with its interrupts masked; the record can be found now,
     // so an upcall can be taken.
     task::preempt::cpu_local::set_irq_off(false);
@@ -120,6 +136,23 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     boot::init(cmdline, initramfs, args);
     log::init(&boot::parse_early_cmdline(cmdline));
     sync::init();
+    task::scheduler::init_idle_tasks();
+    sync::rcu_worker::prepare_default();
+    #[cfg(feature = "cpu-local-test")]
+    if cmdline.contains("irq-migrate-test") {
+        use task::irq_migration_test::{self, ProbeMode};
+
+        let mode = if cmdline.contains("irq-migrate-corrupt-flags") {
+            ProbeMode::CorruptSavedFlags
+        } else {
+            ProbeMode::Verify
+        };
+        irq_migration_test::run(mode);
+    }
+    #[cfg(feature = "cpu-local-test")]
+    if cmdline.contains("fifo-idle-test") || cmdline.contains("fifo-rcu-block-test") {
+        task::scheduler::idle_test::run();
+    }
 
     crate::early_println!(
         "vOSTD up: grant {} KiB, linear map {:#x}, {} vCPU(s), tsc {} kHz, fpu area {} B",
@@ -136,6 +169,8 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
 
     // SAFETY: only the bootstrap vCPU enters here, once, after the heap is ready.
     unsafe { constructors::invoke() };
+    #[cfg(feature = "cpu-local-test")]
+    cpu::local::run();
     __ostd_main()
 }
 
@@ -146,10 +181,14 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
 ///
 /// The caller must have entered the image at `kernelet_entry` on vCPU 0 first.
 pub(crate) unsafe extern "C" fn vcpu_entry(id: u64) {
+    #[cfg(feature = "cpu-local-test")]
+    cpu::local::test_initial_cells();
     // A vCPU starts with its interrupts masked; vCPU 0 has published the host
     // offsets, so this one's record can be found, and an upcall taken.
     task::preempt::cpu_local::set_irq_off(false);
     crate::early_println!("vOSTD: virtual CPU {} up", id);
+    #[cfg(feature = "cpu-local-test")]
+    cpu::local::run();
     boot::smp::run_ap_entry();
     task::scheduler::vcpu_idle_loop()
 }

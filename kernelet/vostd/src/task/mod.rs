@@ -20,7 +20,7 @@ use core::{
     cell::{Cell, SyncUnsafeCell},
     ops::Deref,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use kernel_stack::KernelStack;
@@ -55,8 +55,13 @@ pub struct Task {
     data: Box<dyn Any + Send + Sync>,
     local_data: ForceSync<Box<dyn Any + Send>>,
 
+    // The current UserContext clears this registration before its pinned cell is freed.
+    pub(crate) user_context: AtomicUsize,
+    pub(crate) user_loop: AtomicUsize,
     ctx: SyncUnsafeCell<TaskContext>,
     kstack: KernelStack,
+    /// Owns suspended asynchronous frames, including across vCPU migration.
+    irq_stack: KernelStack,
 
     /// Whether this task has been switched to on a virtual CPU.
     ///
@@ -82,6 +87,17 @@ impl Task {
 
     pub(crate) fn ctx(&self) -> &SyncUnsafeCell<TaskContext> {
         &self.ctx
+    }
+
+    /// Returns whether a CPU still owns this task's execution context.
+    ///
+    /// A scheduler may briefly enqueue a task before its old CPU has finished
+    /// switching away. Queue migration must skip those tasks to avoid creating
+    /// a cycle of CPUs waiting for each other's execution contexts.
+    /// This is a snapshot, not a context reservation: the scheduler must also
+    /// hold the source runqueue lock while removing a runnable task.
+    pub fn is_running(&self) -> bool {
+        self.switched_to_cpu.load(Ordering::Acquire)
     }
 
     /// Returns whether we need to yield execution to another task.
@@ -193,6 +209,7 @@ impl TaskOptions {
         }
 
         let kstack = KernelStack::new_with_guard_page()?;
+        let irq_stack = KernelStack::new_with_guard_page()?;
 
         let mut ctx = TaskContext::new();
         ctx.set_instruction_pointer(
@@ -209,6 +226,9 @@ impl TaskOptions {
             local_data: ForceSync::new(self.local_data.unwrap_or_else(|| Box::new(()))),
             ctx: SyncUnsafeCell::new(ctx),
             kstack,
+            irq_stack,
+            user_context: AtomicUsize::new(0),
+            user_loop: AtomicUsize::new(0),
             switched_to_cpu: AtomicBool::new(false),
             started: AtomicBool::new(false),
             schedule_info: TaskScheduleInfo {
@@ -301,3 +321,11 @@ pub(crate) trait TaskContextApi {
     /// Sets the stack pointer.
     fn set_stack_pointer(&mut self, sp: usize);
 }
+
+#[cfg(feature = "cpu-local-test")]
+mod irq_stack_test;
+#[cfg(feature = "cpu-local-test")]
+pub use irq_stack_test::test_low_stack_busy;
+
+#[cfg(feature = "cpu-local-test")]
+pub(crate) mod irq_migration_test;

@@ -27,16 +27,15 @@
  * 2. **Delivery.** Decide where the kernelet can take it:
  *    - in user mode: klet_virq_raise has already flagged the carrier, and the
  *      resume hook re-enters the kernelet with `user_run` returning 2;
- *    - in kernelet text with its virtual interrupts unmasked, at depth 0, with
- *      room left on the current task's stack: store the interrupted instruction
- *      pointer in the vCPU record, set the record's `irq_off` as hardware clears
- *      IF, and point regs->ip at the image's own `virq_entry`. The interrupt's own
- *      iret does the rest. This is done only outside a critical section, which
- *      is a preemption guard held *or* interrupts masked (klet_critical): the
- *      upcall may switch tasks, which a guard forbids;
- *    - in a critical section, or with too little stack, or in a service, or in
- *      Linux's own code: leave it pending. vOSTD delivers it itself when it
- *      unmasks or drops its last guard.
+ *    - in guest image text, outside services and the maintenance stack:
+ *      prefer ordinary virq_entry when IRQs are unmasked and the published
+ *      task stack has enough room. Its handlers also service reclamation;
+ *    - otherwise: first enforce the host-yield bound below, then a cache
+ *      request may enter its dedicated stub when cache_busy is zero and
+ *      no maintenance entry is active, even while ordinary IRQs are masked;
+ *    - a busy cache or host service leaves maintenance pending. Ordinary
+ *      IRQs remain pending while masked or while stack headroom is low.
+ *      Neither upcall schedules guest tasks.
  *
  * 3. **The bound (two strikes).** If the tick found the carrier in kernelet text in
  *    a critical section *and* Linux wanting the processor, note when (the note is
@@ -101,41 +100,98 @@ static DEFINE_PER_CPU(ktime_t, klet_watch_period_end);
  */
 static DEFINE_PER_CPU(u64, klet_watch_last_tick);
 
-/*
- * Points the interrupted instruction pointer at the image's virtual-interrupt
- * stub, if the kernelet can take an interrupt right now. Returns true if it did.
- *
- * `irq_off` is set here rather than by the stub, so that a second redirect cannot
- * happen before the stub has taken the interrupted instruction pointer onto the
- * task's stack. That is exactly what hardware does to IF, and the stub clears it at
- * the end, as `iret` would.
- */
+// Includes the one-past-top SP so no restoration tail can reuse this stack.
+static bool klet_on_reclaim_stack(struct klet_carrier *c, unsigned long sp)
+{
+	unsigned long base = (unsigned long)c->reclaim_stack;
+
+	return base && sp >= base && sp - base <= KLET_STACK_SIZE;
+}
+
+// The legacy 64-bit IRET frame restores SS:RSP even on a CPL-0 return.
+struct klet_irq_frame {
+	u64 ip, cs, flags, sp, ss;
+};
+
+// Delivers an ordinary interrupt onto the current task's dedicated stack.
+// This trusted ABI field is published by vOSTD's scheduler under its IRQ guard;
+// the current Task owns both mappings until execution cannot resume.
 bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
-	u64 limit;
+	struct klet_irq_frame *frame;
+	u64 limit, irq_base;
 
 	if (user_mode(regs) || !klet_in_image_text(c->inst, regs->ip))
 		return false;
 	if (!klet_in_kernelet(c))
 		return false;
-	if (klet_irq_off(c))
+	if (klet_irq_off(c) || READ_ONCE(c->vrec->reclaim_active) ||
+	    klet_on_reclaim_stack(c, regs->sp))
 		return false;
 
-	/*
-	 * The upcall is pushed onto whichever kernelet stack the current OSTD task
-	 * is on, which vOSTD publishes. Leave Linux its own reserve on that stack —
-	 * a hard interrupt can land there too — plus room for the upcall itself.
-	 */
-	limit = READ_ONCE(c->vrec.stack_limit);
-	if (!limit || regs->sp < limit ||
-	    regs->sp - limit < KLET_UPCALL_HEADROOM)
+	irq_base = READ_ONCE(c->vrec->irq_stack);
+	// Include the one-past-top SP: no tail may reuse a still-live IRET frame.
+	if (irq_base && regs->sp >= irq_base &&
+	    regs->sp - irq_base <= KLET_STACK_SIZE)
+		return false;
+	limit = READ_ONCE(c->vrec->stack_limit);
+	if (!limit || regs->sp < limit || regs->sp - limit > KLET_STACK_SIZE ||
+	    regs->sp - limit < KLET_HOST_IRQ_RESERVE)
 		return false;
 
-	WRITE_ONCE(c->vrec.virq_ip, regs->ip);
-	/* Order: mask first, then divert, so the stub always sees it masked. */
-	WRITE_ONCE(c->vrec.irq_off, 1);
+	// Bootstrap has no Task and cannot schedule from interrupt return. Its
+	// carrier maintenance stack is safe to share: both redirects reject SPs
+	// on that stack until IRETQ has left it.
+	if (!irq_base)
+		irq_base = (unsigned long)c->reclaim_stack;
+	if (!irq_base)
+		return false;
+	frame = (void *)(unsigned long)(irq_base + KLET_STACK_SIZE -
+					sizeof(*frame));
+	*frame = (struct klet_irq_frame){
+		.ip = regs->ip,
+		.cs = regs->cs,
+		.flags = regs->flags,
+		.sp = regs->sp,
+		.ss = regs->ss,
+	};
+	WRITE_ONCE(c->vrec->virq_ip, regs->ip);
+	WRITE_ONCE(c->vrec->irq_off, 1);
+	regs->sp = (unsigned long)frame;
 	regs->ip = (unsigned long)c->inst->entry->virq_entry;
 	atomic_inc(&c->inst->n.virqs);
+	return true;
+}
+
+// Redirects only this carrier, outside cache borrows and snapshot releases.
+// The entry runs no ordinary IRQ callbacks and leaves the IRQ mask unchanged.
+// Its private stack avoids consuming the interrupted task's remaining space.
+static bool klet_reclaim_redirect(struct klet_carrier *c, struct pt_regs *regs)
+{
+	struct klet_irq_frame *frame;
+
+	if (!atomic_read(&c->vrec->reclaim_pending) ||
+	    READ_ONCE(c->vrec->cache_busy) ||
+	    READ_ONCE(c->vrec->reclaim_active))
+		return false;
+	// The guest clears active before restoring registers. Do not overwrite
+	// that frame until IRETQ has atomically left the maintenance stack.
+	if (!c->reclaim_stack || klet_on_reclaim_stack(c, regs->sp))
+		return false;
+
+	frame = (void *)((unsigned long)c->reclaim_stack + KLET_STACK_SIZE -
+			 sizeof(*frame));
+	*frame = (struct klet_irq_frame){
+		.ip = regs->ip,
+		.cs = regs->cs,
+		.flags = regs->flags,
+		.sp = regs->sp,
+		.ss = regs->ss,
+	};
+	WRITE_ONCE(c->vrec->reclaim_ip, regs->ip);
+	WRITE_ONCE(c->vrec->reclaim_active, 1);
+	regs->sp = (unsigned long)frame;
+	regs->ip = (unsigned long)c->inst->entry->reclaim_entry;
 	return true;
 }
 
@@ -184,9 +240,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 		if (last && t > last) {
 			u32 gap_us = (u32)((t - last) / 1000);
 
-			if (gap_us >
-			    (u32)atomic_read(&inst->longest_tick_gap_us))
-				atomic_set(&inst->longest_tick_gap_us, gap_us);
+			klet_atomic_max(&inst->longest_tick_gap_us, gap_us);
 		}
 		this_cpu_write(klet_watch_last_tick, t);
 	}
@@ -215,9 +269,9 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	if (tick) {
 		/* The bit wakes the guest; the counters retain coalesced samples. */
 		if (regs && user_mode(regs) && READ_ONCE(c->user_live))
-			atomic64_inc(&c->vrec.user_ticks);
+			atomic64_inc(&c->vrec->user_ticks);
 		else
-			atomic64_inc(&c->vrec.kernel_ticks);
+			atomic64_inc(&c->vrec->kernel_ticks);
 		klet_virq_raise(c, KLET_VIRQ_TICK);
 	}
 
@@ -234,7 +288,22 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 		goto again;
 	}
 
-	if (!klet_critical(c)) {
+	// Without kernel preemption, Linux cannot schedule when the timer returns
+	// to guest code. Honor its scheduling request on the Linux stack first.
+	// The interrupt remains pending and is delivered after the carrier resumes.
+	// Full-preemption hosts use their ordinary interrupt-return scheduling path.
+	if (!preempt_model_full() && need_resched()) {
+		c->yield_ip = regs->ip;
+		c->forced = false;
+		regs->ip = (unsigned long)klet_yield_stub;
+		goto again;
+	}
+
+	// Ordinary handlers also drain the cache. Prefer them so a stream of
+	// maintenance requests cannot starve timer and other IRQ callbacks.
+	// A guest preemption guard pins its task but does not mask interrupts.
+	// Kernel upcall return schedules only when guest guard depth is zero.
+	if (!klet_irq_off(c)) {
 		c->strike1_ns = 0;
 		if (klet_virq_redirect(c, regs)) {
 			if (!tick)
@@ -250,8 +319,9 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 			c->yield_ip = regs->ip;
 			c->forced = false;
 			regs->ip = (unsigned long)klet_yield_stub;
+			goto again;
 		}
-		goto again;
+		goto reclaim;
 	}
 
 	/*
@@ -261,28 +331,27 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	 */
 	if (!tick) {
 		atomic_inc(&inst->n.fires_masked);
-		goto again;
+		goto reclaim;
 	}
 	if (!need_resched()) {
 		c->strike1_ns = 0;
-		goto again;
+		goto reclaim;
 	}
 
 	now = ktime_get_mono_fast_ns();
 	atomic_inc(&inst->n.deferrals);
 	if (!c->strike1_ns) {
 		c->strike1_ns = now;
-		goto again;
+		goto reclaim;
 	}
 
 	{
 		u32 held_us = (u32)((now - c->strike1_ns) / 1000);
 
-		if (held_us > (u32)atomic_read(&inst->longest_defer_us))
-			atomic_set(&inst->longest_defer_us, held_us);
+		klet_atomic_max(&inst->longest_defer_us, held_us);
 	}
 	if (now - c->strike1_ns < NSEC_PER_MSEC)
-		goto again; /* strike one was less than a tick ago */
+		goto reclaim; /* strike one was less than a tick ago */
 	c->strike1_ns = 0;
 	c->yield_ip = regs->ip;
 	c->forced = true;
@@ -295,7 +364,8 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	 * is about.
 	 */
 	{
-		int i = atomic_inc_return(&inst->forced_recorded) - 1;
+		int i = atomic_fetch_add_unless(&inst->forced_recorded, 1,
+						KLET_FORCED_RECORDS);
 
 		if (i < KLET_FORCED_RECORDS)
 			inst->forced_rec[i] = (struct klet_forced_rec){
@@ -308,6 +378,12 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 			};
 	}
 
+	goto again;
+
+reclaim:
+	// No ordinary upcall or required yield was selected. Maintenance may
+	// proceed even with IRQs masked or insufficient ordinary stack headroom.
+	klet_reclaim_redirect(c, regs);
 again:
 	if (!tick) {
 		/* Back to the period the request cut short. */
@@ -353,16 +429,21 @@ void klet_watch_fire_now(void)
 void klet_watch_arm(struct klet_carrier *c)
 {
 	struct hrtimer *timer;
+	unsigned long flags;
 
 	if (!klet_watch || !klet_watch_ready)
 		return;
 
+	// Keep the timer pointer on this CPU and serialize the inactive test
+	// with the local timer callback and kick IPI's immediate rearm.
+	local_irq_save(flags);
 	timer = this_cpu_ptr(&klet_watch_timer);
 	if (!hrtimer_active(timer)) {
 		this_cpu_write(klet_watch_last_tick, 0);
 		hrtimer_start(timer, ns_to_ktime(KLET_WATCH_INTERVAL_NS),
 			      HRTIMER_MODE_REL_PINNED_HARD);
 	}
+	local_irq_restore(flags);
 }
 
 int klet_watch_init(void)

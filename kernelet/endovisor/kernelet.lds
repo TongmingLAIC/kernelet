@@ -55,6 +55,12 @@ SECTIONS
         KEEP(*(.init_array))
         HIDDEN(__einit_array = .);
     } :data
+    .cpu_local ALIGN(4096) : {
+        HIDDEN(__cpu_local_start = .);
+        KEEP(*(.cpu_local))
+        HIDDEN(__cpu_local_end = .);
+        BYTE(0)
+    } :data
     .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
 
     /* Keep unsupported sections so that garbage collection cannot hide them. */

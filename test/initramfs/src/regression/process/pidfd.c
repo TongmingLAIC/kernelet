@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/poll.h>
+#include <sys/epoll.h>
 #include <fcntl.h>
 #include <signal.h>
 
@@ -85,10 +86,32 @@ END_TEST()
 FN_TEST(wait)
 {
 #define P_PIDFD 3
-	TEST_SUCC(waitid(P_PIDFD, pid_fd, NULL, WEXITED | WNOWAIT));
-	TEST_RES(poll(&pfd, 1, 0), pfd.revents == POLLIN);
-	TEST_SUCC(waitid(P_PIDFD, pid_fd, NULL, WEXITED));
-	TEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLHUP));
+	int epfd = TEST_SUCC(epoll_create1(EPOLL_CLOEXEC));
+	struct epoll_event event = { .events = EPOLLIN, .data.fd = pid_fd };
+	TEST_SUCC(epoll_ctl(epfd, EPOLL_CTL_ADD, pid_fd, &event));
+	siginfo_t info = {};
+	uid_t uid = getuid();
+
+	TEST_RES(waitid(P_PIDFD, pid_fd, &info, WEXITED | WNOWAIT),
+		 info.si_pid == child_pid && info.si_uid == uid &&
+			 info.si_code == CLD_KILLED &&
+			 info.si_status == SIGKILL);
+	TEST_RES(poll(&pfd, 1, 0), _ret == 1 && pfd.revents == POLLIN);
+	TEST_RES(epoll_wait(epfd, &event, 1, 0),
+		 _ret == 1 && event.events == EPOLLIN &&
+			 event.data.fd == pid_fd);
+
+	memset(&info, 0, sizeof(info));
+	TEST_RES(waitid(P_PIDFD, pid_fd, &info, WEXITED),
+		 info.si_pid == child_pid && info.si_uid == uid &&
+			 info.si_code == CLD_KILLED &&
+			 info.si_status == SIGKILL);
+	TEST_RES(poll(&pfd, 1, 0),
+		 _ret == 1 && pfd.revents == (POLLIN | POLLHUP));
+	TEST_RES(epoll_wait(epfd, &event, 1, 0),
+		 _ret == 1 && event.events == (EPOLLIN | EPOLLHUP) &&
+			 event.data.fd == pid_fd);
+	TEST_SUCC(close(epfd));
 	TEST_ERRNO(waitid(P_PIDFD, pid_fd, NULL, WNOHANG | WEXITED), ECHILD);
 
 	TEST_ERRNO(waitid(P_PIDFD, 100, NULL, WNOHANG | WEXITED), EBADF);

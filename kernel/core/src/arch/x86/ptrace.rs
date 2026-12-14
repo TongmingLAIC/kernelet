@@ -87,10 +87,14 @@ impl CUserRegsStruct {
     fn from_regs(user_context: &UserContext, fs_base: FsBase, gs_base: GsBase) -> Self {
         let mut out = Self::default();
         let bytes = out.as_mut_bytes();
+        #[cfg(feature = "kernelet")]
+        let general_regs = &user_context.general_regs();
+        #[cfg(not(feature = "kernelet"))]
+        let general_regs = user_context.general_regs();
         for rule in REG_RULES {
             let value = match rule.policy {
                 Policy::Fixed(val) => val,
-                _ => (rule.get.unwrap())(user_context.general_regs()),
+                _ => (rule.get.unwrap())(general_regs),
             };
             write_word(bytes, rule.offset, value);
         }
@@ -157,7 +161,11 @@ impl CUserRegsStruct {
                 _ => {
                     let rule = RegRule::for_offset(offset)
                         .expect("every other register has a rule in `REG_RULES`");
-                    rule.apply(new_user_context.general_regs_mut(), value)?;
+                    #[cfg(feature = "kernelet")]
+                    let general_regs = &mut *new_user_context.general_regs_mut();
+                    #[cfg(not(feature = "kernelet"))]
+                    let general_regs = new_user_context.general_regs_mut();
+                    rule.apply(general_regs, value)?;
                 }
             }
         }
@@ -263,7 +271,10 @@ impl Regset {
 
 /// x86-64 register state saved while a tracee is stopped.
 pub(crate) struct PtraceState {
+    #[cfg(not(feature = "kernelet"))]
     user_context: UserContext,
+    #[cfg(feature = "kernelet")]
+    user_context: ostd::arch::cpu::context::UserContextSnapshot,
     fs_base: FsBase,
     gs_base: GsBase,
     orig_syscall_ret: usize,
@@ -281,7 +292,10 @@ impl PtraceState {
         orig_syscall_ret: Option<usize>,
     ) -> Self {
         Self {
+            #[cfg(not(feature = "kernelet"))]
             user_context: user_context.clone(),
+            #[cfg(feature = "kernelet")]
+            user_context: user_context.snapshot(),
             fs_base: supp_context.fs_base().get(),
             gs_base: supp_context.gs_base().get(),
             orig_syscall_ret: orig_syscall_ret.unwrap_or(Self::NOT_A_SYSCALL),
@@ -292,7 +306,14 @@ impl PtraceState {
 
     /// Restores the possibly modified registers when the tracee resumes.
     pub(crate) fn restore(self, user_context: &mut UserContext, supp_context: &SuppUserContext) {
-        *user_context = self.user_context;
+        #[cfg(not(feature = "kernelet"))]
+        {
+            *user_context = self.user_context;
+        }
+        #[cfg(feature = "kernelet")]
+        {
+            *user_context = UserContext::from_snapshot(self.user_context);
+        }
         supp_context.fs_base().set(self.fs_base);
         supp_context.gs_base().set(self.gs_base);
         if self.is_fpu_dirty {
@@ -309,7 +330,11 @@ impl PtraceState {
 
     /// Returns the x86-64 general-purpose register ABI snapshot.
     pub(crate) fn get_user_regs(&self) -> CUserRegsStruct {
-        let mut regs = CUserRegsStruct::from_regs(&self.user_context, self.fs_base, self.gs_base);
+        #[cfg(feature = "kernelet")]
+        let context = &UserContext::from_snapshot(self.user_context);
+        #[cfg(not(feature = "kernelet"))]
+        let context = &self.user_context;
+        let mut regs = CUserRegsStruct::from_regs(context, self.fs_base, self.gs_base);
         regs.orig_rax = self.orig_syscall_ret;
         regs
     }
@@ -320,12 +345,15 @@ impl PtraceState {
     }
 
     fn set_user_regs_prefix(&mut self, regs: CUserRegsStruct, len: usize) -> Result<()> {
-        regs.apply_prefix_to(
-            &mut self.user_context,
-            &mut self.fs_base,
-            &mut self.gs_base,
-            len,
-        )?;
+        #[cfg(feature = "kernelet")]
+        let context = &mut UserContext::from_snapshot(self.user_context);
+        #[cfg(not(feature = "kernelet"))]
+        let context = &mut self.user_context;
+        regs.apply_prefix_to(context, &mut self.fs_base, &mut self.gs_base, len)?;
+        #[cfg(feature = "kernelet")]
+        {
+            self.user_context = context.snapshot();
+        }
         if core::mem::offset_of!(CUserRegsStruct, orig_rax) < len {
             self.orig_syscall_ret = regs.orig_rax;
         }

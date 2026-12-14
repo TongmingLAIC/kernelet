@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(not(feature = "kernelet"))]
 use core::cell::{Cell, RefCell};
 
 use ostd::irq::DisabledLocalIrqGuard;
@@ -91,18 +92,21 @@ use ostd::irq::DisabledLocalIrqGuard;
 ///
 /// Therefore, we omit the preemption guards for better performance and
 /// defer preemption considerations to future work on the native kernel.
-/// The kernelet guards the accessors because a virtual interrupt can preempt them.
+/// The kernelet instead uses the synchronized implementation below so scheduling
+/// hooks need not borrow the interrupted task's thread-local data.
 ///
 /// [`before_schedule`]: Self::before_schedule
 /// [`before_user_exec`]: Self::before_user_exec
 /// [`get`]: Self::get
 /// [`set`]: Self::set
+#[cfg(not(feature = "kernelet"))]
 #[derive(Debug)]
 pub(crate) struct CpuSync<R> {
     location: Cell<CanonicalValueLocation>,
     reg: RefCell<R>,
 }
 
+#[cfg(not(feature = "kernelet"))]
 impl<R: UserReg> CpuSync<R> {
     /// Constructs a `CpuSync` holding `reg`,
     /// with the canonical value initially `InMemory`.
@@ -125,9 +129,6 @@ impl<R: UserReg> CpuSync<R> {
     where
         R: Clone,
     {
-        // Prevent a guest scheduling interrupt from switching the CPU register owner while reading it.
-        #[cfg(feature = "kernelet")]
-        let _guard = ostd::task::disable_preempt();
         if self.location.get() == CanonicalValueLocation::OnCpu {
             self.reg.borrow_mut().save_from_cpu();
             self.location.set(CanonicalValueLocation::Both);
@@ -151,9 +152,6 @@ impl<R: UserReg> CpuSync<R> {
     ///
     /// [`before_user_exec`]: Self::before_user_exec
     pub(crate) fn set(&self, new_reg: R) {
-        // Keep the guest scheduler from saving the old register value over the replacement.
-        #[cfg(feature = "kernelet")]
-        let _guard = ostd::task::disable_preempt();
         *self.reg.borrow_mut() = new_reg;
         if self.location.get() != CanonicalValueLocation::InMemory {
             self.location.set(CanonicalValueLocation::InMemory);
@@ -193,6 +191,63 @@ impl<R: UserReg> CpuSync<R> {
     }
 }
 
+/// A register cache protected by its enclosing supplementary-context lock.
+///
+/// Every operation refers to the current task's registers. Mutable access is
+/// confined to the enclosing IRQ lock, so a scheduling hook cannot interrupt a
+/// canonical-value transition. The value itself does not acquire another lock.
+#[cfg(feature = "kernelet")]
+#[derive(Debug)]
+pub(crate) struct CpuSync<R> {
+    location: CanonicalValueLocation,
+    reg: R,
+}
+
+#[cfg(feature = "kernelet")]
+impl<R: UserReg> CpuSync<R> {
+    /// Constructs a cache whose canonical value initially lives in memory.
+    pub(super) const fn new(reg: R) -> Self {
+        Self {
+            location: CanonicalValueLocation::InMemory,
+            reg,
+        }
+    }
+
+    /// Copies the canonical value into existing storage under the context lock.
+    pub(super) fn copy_to(&mut self, destination: &mut R) {
+        if self.location == CanonicalValueLocation::OnCpu {
+            self.reg.save_from_cpu();
+            self.location = CanonicalValueLocation::Both;
+        }
+        self.reg.copy_to(destination);
+    }
+
+    /// Replaces the memory value, returning the old value for destruction outside the lock.
+    pub(super) fn replace(&mut self, new_reg: R) -> R {
+        let old_reg = core::mem::replace(&mut self.reg, new_reg);
+        self.location = CanonicalValueLocation::InMemory;
+        old_reg
+    }
+
+    /// Saves the current task's CPU value before switching away from it.
+    pub(super) fn before_schedule(&mut self, guard: &DisabledLocalIrqGuard) {
+        if self.location == CanonicalValueLocation::OnCpu {
+            self.reg.save_from_cpu_with_irq_disabled(guard);
+        }
+        self.location = CanonicalValueLocation::InMemory;
+    }
+
+    /// Restores the current task's registers before entering userspace.
+    ///
+    /// The caller must keep `guard` until actual user entry.
+    pub(super) fn before_user_exec(&mut self, guard: &DisabledLocalIrqGuard) {
+        if self.location == CanonicalValueLocation::InMemory {
+            self.reg.restore_to_cpu_with_irq_disabled(guard);
+        }
+        self.location = CanonicalValueLocation::OnCpu;
+    }
+}
+
 /// A user-mode CPU register
 /// whose in-memory value may be moved to and from the CPU's hardware register.
 ///
@@ -200,6 +255,12 @@ impl<R: UserReg> CpuSync<R> {
 /// (e.g. the user FS base, the user GS base, or the FPU XSAVE area)
 /// into a struct that implements this trait.
 pub(crate) trait UserReg {
+    /// Copies the value into existing storage without allocation or destruction.
+    ///
+    /// The destination must be compatible with the current CPU's register format.
+    #[cfg(feature = "kernelet")]
+    fn copy_to(&self, destination: &mut Self);
+
     /// Saves the current value from the CPU register(s) into `self`.
     ///
     /// May be invoked in any IRQ state.
@@ -209,7 +270,7 @@ pub(crate) trait UserReg {
     /// with the caller's guarantee that local IRQs are disabled.
     ///
     /// Implementors may override to take a cheaper path
-    /// that is only safe with IRQs disabled
+    /// that is only safe with IRQs disabled.
     /// The default falls back to [`Self::save_from_cpu`].
     fn save_from_cpu_with_irq_disabled(&mut self, _guard: &DisabledLocalIrqGuard) {
         self.save_from_cpu();
@@ -224,7 +285,7 @@ pub(crate) trait UserReg {
     /// with the caller's guarantee that local IRQs are disabled.
     ///
     /// Implementors may override to take a cheaper path
-    /// that is only safe with IRQs disabled
+    /// that is only safe with IRQs disabled.
     /// The default falls back to [`Self::restore_to_cpu`].
     fn restore_to_cpu_with_irq_disabled(&self, _guard: &DisabledLocalIrqGuard) {
         self.restore_to_cpu();
@@ -245,6 +306,11 @@ enum CanonicalValueLocation {
 // ---------- `UserReg` impls for OSTD register types ----------
 
 impl UserReg for ostd::arch::cpu::context::FpuContext {
+    #[cfg(feature = "kernelet")]
+    fn copy_to(&self, destination: &mut Self) {
+        destination.as_bytes_mut().copy_from_slice(self.as_bytes());
+    }
+
     fn save_from_cpu(&mut self) {
         self.save();
     }
@@ -256,6 +322,11 @@ impl UserReg for ostd::arch::cpu::context::FpuContext {
 
 #[cfg(target_arch = "x86_64")]
 impl UserReg for ostd::arch::cpu::context::FsBase {
+    #[cfg(feature = "kernelet")]
+    fn copy_to(&self, destination: &mut Self) {
+        *destination = *self;
+    }
+
     fn save_from_cpu(&mut self) {
         self.save();
     }
@@ -267,6 +338,11 @@ impl UserReg for ostd::arch::cpu::context::FsBase {
 
 #[cfg(target_arch = "x86_64")]
 impl UserReg for ostd::arch::cpu::context::GsBase {
+    #[cfg(feature = "kernelet")]
+    fn copy_to(&self, destination: &mut Self) {
+        *destination = *self;
+    }
+
     fn save_from_cpu(&mut self) {
         let guard = ostd::irq::disable_local();
         self.save(&guard);

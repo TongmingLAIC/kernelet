@@ -20,6 +20,7 @@ use crate::process::{WaitOptions, signal::sig_num::SigNum};
 #[derive(Debug)]
 pub(crate) struct ProcessStatus {
     is_zombie: AtomicBool,
+    is_reaped: AtomicBool,
     is_vfork_child: AtomicBool,
     exit_code: AtomicU32,
     stop_status: StopStatus,
@@ -29,6 +30,7 @@ impl Default for ProcessStatus {
     fn default() -> Self {
         Self {
             is_zombie: AtomicBool::new(false),
+            is_reaped: AtomicBool::new(false),
             is_vfork_child: AtomicBool::new(false),
             exit_code: AtomicU32::new(0),
             stop_status: StopStatus::new(),
@@ -37,6 +39,17 @@ impl Default for ProcessStatus {
 }
 
 impl ProcessStatus {
+    /// Returns whether the parent has consumed the process's exit status.
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.is_reaped.load(Ordering::Acquire)
+    }
+
+    /// Publishes reaping independently of the last reference to the process.
+    pub(super) fn set_reaped(&self) {
+        debug_assert!(self.is_zombie());
+        self.is_reaped.store(true, Ordering::Release);
+    }
+
     /// Returns whether the process is a zombie process.
     pub(crate) fn is_zombie(&self) -> bool {
         // Use the `Acquire` memory order to make the exit code visible.

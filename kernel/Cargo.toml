@@ -18,6 +18,7 @@ aster-uart.workspace = true
 aster-i8042.workspace = true
 
 [features]
+sync-bench = ["aster-core/sync-bench"]
 default = ["cvm_guest"]
 coverage = ["aster-core/coverage"]
 cvm_guest = ["aster-core/cvm_guest"]

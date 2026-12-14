@@ -33,6 +33,10 @@ pub struct MemStats {
     pub wait_sleeps: u64,
     pub wakes: u64,
     pub spaces: u64,
+    pub map_batches: u64,
+    pub protect_batches: u64,
+    pub batch_maps: u64,
+    pub batch_protects: u64,
     /// vOSTD: compare-and-swap retries and slow-path waits of the range lock.
     pub lock_cas_retries: u64,
     pub lock_waits: u64,
@@ -76,6 +80,10 @@ impl MemStats {
             wait_sleeps,
             wakes,
             spaces,
+            map_batches,
+            protect_batches,
+            batch_maps,
+            batch_protects,
             lock_cas_retries,
             lock_waits,
             grace_periods,
@@ -110,6 +118,10 @@ pub fn mem_stats() -> MemStats {
         m.wait_sleeps = r(&h.wait_sleeps);
         m.wakes = r(&h.wakes);
         m.spaces = r(&h.spaces);
+        m.map_batches = r(&h.map_batches);
+        m.protect_batches = r(&h.protect_batches);
+        m.batch_maps = r(&h.batch_maps);
+        m.batch_protects = r(&h.batch_protects);
         m.lifted = r(&h.lifted);
     }
     let l = |a: &core::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);

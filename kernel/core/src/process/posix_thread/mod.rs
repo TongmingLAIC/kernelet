@@ -37,6 +37,10 @@ mod personality;
 mod posix_thread_ext;
 pub(crate) mod ptrace;
 mod robust_list;
+#[cfg(feature = "kernelet")]
+mod schedule_state;
+#[cfg(feature = "kernelet")]
+mod supp_user_context;
 mod thread_local;
 
 pub(crate) use builder::PosixThreadBuilder;
@@ -53,6 +57,8 @@ pub struct PosixThread {
     // Immutable part
     process: Weak<Process>,
     task: Weak<Task>,
+    #[cfg(feature = "kernelet")]
+    schedule_state: Arc<schedule_state::ScheduleState>,
 
     // Mutable part
     tid: AtomicU32,
@@ -111,6 +117,18 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    /// Saves the current task's registers without borrowing its thread-local data.
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn before_schedule(&self, guard: &ostd::irq::DisabledLocalIrqGuard) {
+        self.schedule_state.user_context.before_schedule(guard);
+    }
+
+    /// Activates the current task's VMAR without borrowing its thread-local data.
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn after_schedule(&self, guard: &ostd::irq::DisabledLocalIrqGuard) {
+        self.schedule_state.activate(guard);
+    }
+
     pub(crate) fn process(&self) -> Arc<Process> {
         self.process.upgrade().unwrap()
     }

@@ -285,12 +285,7 @@ pub(super) fn activate_vmar<'a>(
 
     let old_vmar = {
         let irq_guard = irq::disable_local();
-        let old_vmar = ctx
-            .thread_local
-            .vmar()
-            .borrow_mut()
-            .replace(new_vmar)
-            .unwrap();
+        let old_vmar = ctx.thread_local.replace_vmar(new_vmar, &irq_guard);
         vmar_arc.vm_space().activate(&irq_guard);
         old_vmar
     };

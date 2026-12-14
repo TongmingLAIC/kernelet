@@ -232,7 +232,7 @@ SCHED_MODE    ?= policy
 SCHED_DUR     ?= 3000
 SCHED_ARGS    ?=
 SCHED_RUNMODE ?= policy
-MIRROR        ?= 1
+MIRROR        ?= 0
 
 stage-sched: endovisor-module image $(HOLDER) $(BUILD)/run-sched
 	$(call stage_base,klet_watch=$(WATCH) klet_mirror=$(MIRROR))
@@ -252,8 +252,7 @@ sched-boot:
 SCHED_TIMEOUT ?= 180
 
 SCHED_POLICY_LOG := $(BUILD)/serial-sched-policy.log
-SCHED_COOP_ON    := $(BUILD)/serial-sched-coop-on.log
-SCHED_COOP_OFF   := $(BUILD)/serial-sched-coop-off.log
+SCHED_COOP_ON    := $(BUILD)/serial-sched-coop-short.log
 SCHED_COOP_OVER  := $(BUILD)/serial-sched-coop-over.log
 SCHED_FAIR1      := $(BUILD)/serial-sched-fair1.log
 SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
@@ -276,20 +275,12 @@ sched-fpu:
 	cp $(SERIAL) $(BUILD)/serial-sched-fpu.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-fpu
 
-# 2. Cooperative: the mirror, with it and without it, and the overstayer.
-#
-# The design bounds a critical section that Linux wants the processor back
-# from at two 1 ms ticks (watch.c forces the yield at the first tick at least a
-# millisecond after the first strike). The check allows 4000 us, because the
-# deferral is measured in wall clock, and a tick that a busy host delivers late
-# lengthens it; the check prints beside it the boot's stolen_ms and the longest
-# gap between two watch ticks.
+# 2. Guest critical sections do not suppress Linux scheduling.
+# Exercise both ordinary contention and a task holding a guard for 10 ms.
 sched-coop:
-	$(SUITE_MAKE) sched-boot SCHED_MODE=coop SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=1
-	cp $(SERIAL) $(SCHED_COOP_ON)
 	$(SUITE_MAKE) sched-boot SCHED_MODE=coop SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=0
-	cp $(SERIAL) $(SCHED_COOP_OFF)
-	$(SUITE_MAKE) sched-boot SCHED_MODE=coop-over SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=1
+	cp $(SERIAL) $(SCHED_COOP_ON)
+	$(SUITE_MAKE) sched-boot SCHED_MODE=coop-over SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=0
 	cp $(SERIAL) $(SCHED_COOP_OVER)
 	@$(SUITE_MAKE) --no-print-directory check-sched-coop
 
@@ -349,41 +340,25 @@ check-sched-fpu:
 
 check-sched-coop:
 	@rc=0; \
-	for f in $(SCHED_COOP_ON) $(SCHED_COOP_OFF) $(SCHED_COOP_OVER); do \
+	for f in $(SCHED_COOP_ON) $(SCHED_COOP_OVER); do \
 	  echo "--- $$f"; grep -E 'STATS|SCHED-RESULT coop|competitor rounds|SIB-USEC|KLET-USEC|runnable task' $$f | sed 's/\r$$//'; \
-	done; \
-	bon=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_ON) | tail -1 | cut -d= -f2); \
-	boff=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_OFF) | tail -1 | cut -d= -f2); \
-	bovr=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	fy=$$(grep -o 'forced_yields=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	dus=$$(grep -o 'longest_defer_us=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	stolen=$$(grep -o 'stolen_ms=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	gap=$$(grep -o 'longest_tick_gap_us=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	if [ "$${bon:-1}" -eq 0 ]; then \
-	  echo "  ok      with the mirror on, 0 involuntary deschedules of a carrier in a critical section"; \
-	else echo "  BAD     with the mirror on, $$bon involuntary deschedule(s) in a critical section"; rc=1; fi; \
-	echo "  info    with the mirror off: $$boff involuntary deschedule(s) in a critical section"; \
-	if [ "$${boff:-0}" -gt 0 ]; then \
-	  echo "  ok      the mirror is what makes the difference (off: $$boff, on: $$bon)"; \
-	else echo "  info    the control run also saw 0; the host did not preempt a critical section"; fi; \
-	if [ "$${fy:-0}" -gt 0 ]; then \
-	  echo "  ok      the overstayer was forced to yield $$fy time(s)"; \
-	else echo "  BAD     the overstayer was never forced to yield"; rc=1; fi; \
-	echo "  info    the overstayer boot's longest deferral was $$dus us, measured in wall clock;" \
-	     "its carriers spent $${stolen:-?} ms off a processor while running kernelet code (stolen_ms)," \
-	     "and the longest gap between two watch ticks was $${gap:-?} us"; \
-	if [ "$${dus:-999999}" -le 4000 ]; then \
-	  echo "  ok      no critical section kept a processor for more than 4000 us (longest deferral $$dus us)"; \
-	else echo "  BAD     a critical section kept a processor for $$dus us"; rc=1; fi; \
-	if [ "$${bovr:-1}" -eq 0 ]; then \
-	  echo "  ok      even with an overstayer, 0 involuntary deschedules in a critical section"; \
-	else echo "  BAD     with an overstayer, $$bovr involuntary deschedule(s)"; rc=1; fi; \
-	for f in $(SCHED_COOP_ON) $(SCHED_COOP_OFF) $(SCHED_COOP_OVER); do \
+	  for pat in 'SCHED-RESULT coop' 'kernelet: stopped, exit code 0' 'mirror off'; do \
+	    if ! grep -qF "$$pat" $$f; then echo "  MISSING $$f: $$pat"; rc=1; fi; \
+	  done; \
+	  if ! grep -qE 'SIB-USEC [1-9][0-9]*' $$f; then \
+	    echo "  BAD     the host competitor made no progress"; rc=1; \
+	  fi; \
 	  for pat in $(CHECK_BAD); do \
 	    if grep -qF "$$pat" $$f; then echo "  BAD     $$f contains $$pat"; rc=1; fi; \
 	  done; \
 	  $(call CHECK_UNLOAD,$$f); \
 	done; \
+	if ! grep -qE 'host_guard_preempts=[1-9][0-9]*' $(SCHED_COOP_OVER); then \
+	  echo "  BAD     no actual host preemption while a guest guard was held"; rc=1; \
+	fi; \
+	if ! grep -qE 'overstays=[1-9][0-9]*' $(SCHED_COOP_OVER); then \
+	  echo "  BAD     the long guest critical section never ran"; rc=1; \
+	fi; \
 	if [ $$rc -eq 0 ]; then echo "make sched-coop: PASS"; else echo "make sched-coop: FAIL"; fi; \
 	exit $$rc
 

@@ -5,9 +5,12 @@
 # The module carries no kernelet image: an image is a file of its own, which
 # the holder registers as a kind (KLET_KIND_REGISTER) and image.c loads and
 # relocates. One endovisor.ko serves every kernel proper.
+# Optimize the execution bridge even when the small host kernel uses -Os.
+ccflags-y += -O2
+
 obj-m += endovisor.o
 
-endovisor-y := main.o image.o sandbox.o agent_channel.o carrier.o space.o evict.o watch.o sched.o switch.o
+endovisor-y := main.o image.o sandbox.o agent_channel.o carrier.o space.o evict.o watch.o sched.o local.o switch.o
 
 # objtool does not understand a function that returns on a different stack
 # than it was called on.

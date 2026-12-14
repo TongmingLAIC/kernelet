@@ -22,7 +22,7 @@ pub(crate) struct PidFile {
 
 impl Debug for PidFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());
+        let pid = self.process_opt().map_or(u32::MAX, |p| p.pid());
         f.debug_struct("PidFile")
             .field("process", &pid)
             .field("is_nonblocking", &self.common.is_nonblocking())
@@ -51,7 +51,7 @@ impl PidFile {
         // and epoll(7).  When the process that it refers to terminates, these
         // interfaces indicate the file descriptor as readable."
         // Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>.
-        let Some(process) = self.process.upgrade() else {
+        let Some(process) = self.process_opt() else {
             // The process has been reaped.
             return IoEvents::IN | IoEvents::HUP;
         };
@@ -67,7 +67,9 @@ impl PidFile {
     }
 
     pub(crate) fn process_opt(&self) -> Option<Arc<Process>> {
-        self.process.upgrade()
+        self.process
+            .upgrade()
+            .filter(|process| !process.status().is_reaped())
     }
 }
 
@@ -112,7 +114,7 @@ impl FileLike for PidFile {
         if fd_flags.contains(FdFlags::CLOEXEC) {
             flags |= CreationFlags::O_CLOEXEC.bits();
         }
-        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());
+        let pid = self.process_opt().map_or(u32::MAX, |p| p.pid());
 
         Box::new(FdInfo { flags, pid })
     }
@@ -120,9 +122,10 @@ impl FileLike for PidFile {
 
 impl Pollable for PidFile {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
-        let Some(process) = self.process.upgrade() else {
+        let Some(process) = self.process_opt() else {
             // The process has been reaped.
-            return mask & (IoEvents::IN | IoEvents::HUP);
+            // HUP is reported even if the caller only requested readability.
+            return (mask | IoEvents::ALWAYS_POLL) & (IoEvents::IN | IoEvents::HUP);
         };
         process
             .pidfile_pollee

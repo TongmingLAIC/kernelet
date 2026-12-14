@@ -25,7 +25,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::Paddr;
+use super::{HasPaddr, Paddr};
 
 /// Makes a structure usable as frame metadata.
 ///
@@ -49,13 +49,14 @@ pub(crate) static OWNER_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// A handle to a frame of the grant: one counted reference.
 pub struct Frame<M: AnyFrameMeta + ?Sized = ()> {
-    paddr: Paddr,
+    // The grant and its metadata slots stay fixed for the sandbox lifetime.
+    index: usize,
     _marker: PhantomData<M>,
 }
 
 impl<M: AnyFrameMeta + ?Sized> core::fmt::Debug for Frame<M> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Frame").field(&self.paddr).finish()
+        f.debug_tuple("Frame").field(&self.paddr()).finish()
     }
 }
 
@@ -82,40 +83,44 @@ impl<M: AnyFrameMeta + ?Sized> Frame<M> {
     #[track_caller]
     pub(crate) unsafe fn from_raw(paddr: Paddr) -> Self {
         OWNER_CHECKS.fetch_add(1, Ordering::Relaxed);
-        allocator::note_from_raw(paddr, core::panic::Location::caller());
-        let refs = allocator::refcount(paddr)
+        let index = allocator::index(paddr)
             .unwrap_or_else(|| panic!("Frame::from_raw({:#x}): not a frame of the grant", paddr));
+        allocator::note_from_raw(index, core::panic::Location::caller());
+        let refs = allocator::refcount(index);
         assert!(
             refs > 0,
             "Frame::from_raw({:#x}): a stale frame, already given back",
             paddr
         );
-        Self::from_raw_unchecked(paddr)
+        Self::from_index(index)
     }
 
-    fn from_raw_unchecked(paddr: Paddr) -> Self {
+    /// Wraps an already-owned reference to a stable grant metadata slot.
+    fn from_index(index: usize) -> Self {
         Self {
-            paddr,
+            index,
             _marker: PhantomData,
         }
     }
 
     /// Gives up the handle without dropping its reference.
     pub(crate) fn into_raw(self) -> Paddr {
-        let paddr = self.paddr;
+        let paddr = self.paddr();
         core::mem::forget(self);
         paddr
     }
 
     /// Returns the number of counted references to this frame.
     pub fn reference_count(&self) -> u64 {
-        allocator::refcount(self.paddr).unwrap_or(0) as u64
+        allocator::refcount(self.index) as u64
     }
 
     /// Borrows a reference without counting it.
     pub fn borrow(&self) -> FrameRef<'_, M> {
-        // SAFETY: the borrow does not outlive `self`, which holds a reference.
-        unsafe { FrameRef::borrow_paddr(self.paddr) }
+        FrameRef {
+            inner: ManuallyDrop::new(Self::from_index(self.index)),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -141,20 +146,20 @@ unsafe impl<M: AnyFrameMeta + ?Sized> crate::sync::non_null::NonNullPtr for Fram
     }
 
     fn ref_as_raw(value: FrameRef<'_, M>) -> core::ptr::NonNull<Self::Target> {
-        core::ptr::NonNull::new(value.inner.paddr as *mut _).unwrap()
+        core::ptr::NonNull::new(value.inner.paddr() as *mut _).unwrap()
     }
 }
 
 impl<M: AnyFrameMeta + ?Sized> Clone for Frame<M> {
     fn clone(&self) -> Self {
-        allocator::inc_ref(self.paddr);
-        Self::from_raw_unchecked(self.paddr)
+        allocator::inc_ref(self.index);
+        Self::from_index(self.index)
     }
 }
 
 impl<M: AnyFrameMeta + ?Sized> PartialEq for Frame<M> {
     fn eq(&self, other: &Self) -> bool {
-        self.paddr == other.paddr
+        self.index == other.index
     }
 }
 
@@ -162,7 +167,7 @@ impl<M: AnyFrameMeta + ?Sized> Eq for Frame<M> {}
 
 impl<M: AnyFrameMeta + ?Sized> super::HasPaddr for Frame<M> {
     fn paddr(&self) -> Paddr {
-        self.paddr
+        allocator::paddr(self.index)
     }
 }
 
@@ -175,7 +180,7 @@ impl<M: AnyFrameMeta + ?Sized> super::HasSize for Frame<M> {
 impl<M: AnyFrameMeta + ?Sized> Drop for Frame<M> {
     fn drop(&mut self) {
         // SAFETY: this handle owns one reference, consumed by its destructor.
-        unsafe { allocator::dec_ref(self.paddr) };
+        unsafe { allocator::dec_ref(self.index) };
     }
 }
 
@@ -192,10 +197,11 @@ impl<M: AnyFrameMeta + ?Sized> FrameRef<'_, M> {
     /// Something must hold a counted reference to the frame at `paddr` for the
     /// borrow's whole lifetime.
     pub(crate) unsafe fn borrow_paddr(paddr: Paddr) -> Self {
-        let refs = allocator::refcount(paddr).unwrap_or(0);
+        let index = allocator::index(paddr).expect("FrameRef of a frame outside the grant");
+        let refs = allocator::refcount(index);
         assert!(refs > 0, "FrameRef of a free frame {:#x}", paddr);
         Self {
-            inner: ManuallyDrop::new(Frame::from_raw_unchecked(paddr)),
+            inner: ManuallyDrop::new(Frame::from_index(index)),
             _marker: PhantomData,
         }
     }
@@ -212,7 +218,7 @@ impl<M: AnyFrameMeta + ?Sized> Deref for FrameRef<'_, M> {
 impl<M: AnyFrameMeta + ?Sized> core::fmt::Debug for FrameRef<'_, M> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FrameRef")
-            .field("paddr", &self.inner.paddr)
+            .field("paddr", &self.inner.paddr())
             .finish()
     }
 }
@@ -223,14 +229,20 @@ impl<M: untyped::AnyUFrameMeta + ?Sized> super::io::util::HasVmReaderWriter for 
     fn reader(&self) -> super::VmReader<'_, super::Infallible> {
         // SAFETY: This handle keeps the frame's direct-map alias valid.
         unsafe {
-            super::VmReader::from_kernel_range(super::paddr_to_vaddr(self.paddr), super::PAGE_SIZE)
+            super::VmReader::from_kernel_range(
+                super::paddr_to_vaddr(self.paddr()),
+                super::PAGE_SIZE,
+            )
         }
     }
 
     fn writer(&self) -> super::VmWriter<'_, super::Infallible> {
         // SAFETY: Frame contents are untyped. The handle retains the backing page.
         unsafe {
-            super::VmWriter::from_kernel_range(super::paddr_to_vaddr(self.paddr), super::PAGE_SIZE)
+            super::VmWriter::from_kernel_range(
+                super::paddr_to_vaddr(self.paddr()),
+                super::PAGE_SIZE,
+            )
         }
     }
 }
@@ -250,7 +262,9 @@ pub mod untyped {
 
     impl<M: AnyUFrameMeta> From<Frame<M>> for UFrame {
         fn from(frame: Frame<M>) -> Self {
-            Frame::from_raw_unchecked(frame.into_raw())
+            let index = frame.index;
+            core::mem::forget(frame);
+            Frame::from_index(index)
         }
     }
 }

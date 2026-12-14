@@ -279,7 +279,7 @@ crc32fast = "1.4"
 fdt = { version = "0.1.5", features = ["pretty-printing"] }
 inherit-methods-macro = { git = "https://github.com/asterinas/inherit-methods-macro", rev = "98f7e3e", version = "0.1.0" }
 intrusive-collections = { version = "0.9.6", features = ["nightly"] }
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_info"] }
 loongArch64 = "0.2.5"
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 rand = { version = "0.9.2", default-features = false }

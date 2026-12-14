@@ -420,6 +420,20 @@ int main(void)
 	record(1, "PORT virtual timer passed\n");
 	test_fork();
 	record(1, "PORT fork COW and ENOENT passed\n");
+	pid_t local_state = fork();
+	require_sys(local_state >= 0, "fork local-state test");
+	if (local_state == 0) {
+		execl("/bin/local-state", "local-state", (char *)NULL);
+		require_sys(0, "exec local-state test");
+	}
+	wait_status(local_state, 0);
+	pid_t syscall_state = fork();
+	require_sys(syscall_state >= 0, "fork syscall state test");
+	if (syscall_state == 0) {
+		execl("/bin/syscall-state", "syscall-state", (char *)NULL);
+		require_sys(0, "exec syscall state test");
+	}
+	wait_status(syscall_state, 0);
 	test_local_services();
 	test_server();
 	record(1, "PORT server passed\n");

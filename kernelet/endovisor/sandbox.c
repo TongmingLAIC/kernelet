@@ -31,6 +31,7 @@
 #include <linux/random.h>
 #include <linux/sched/mm.h>
 #include <linux/module.h>
+#include <linux/nospec.h>
 #include <linux/poll.h>
 #include <uapi/linux/pidfd.h>
 #include <linux/net.h>
@@ -366,6 +367,7 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	mutex_init(&inst->archive_mutex);
 	spin_lock_init(&inst->lock);
 	init_waitqueue_head(&inst->arrive_wq);
+	init_waitqueue_head(&inst->reclaim_wq);
 	init_waitqueue_head(&inst->exit_wq);
 	init_waitqueue_head(&inst->input_wq);
 	INIT_KFIFO(inst->console_input);
@@ -380,8 +382,9 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	inst->memory_initial = initial;
 	inst->memory_max = max;
 	inst->max_tasks = cr.max_tasks;
-	inst->kstack_max = min_t(u64, cr.max_tasks, UINT_MAX - KLET_MAX_VCPUS) +
-			   cr.nr_vcpus;
+	inst->kstack_max = 2 * min_t(u64, cr.max_tasks,
+				     (UINT_MAX - 4 * KLET_MAX_VCPUS) / 2) +
+			   4 * cr.nr_vcpus;
 	inst->cmdline = cmdline;
 	cmdline = NULL;
 	inst->cgrp = cgrp;
@@ -670,11 +673,66 @@ static int compare_paddr(const void *a, const void *b)
 	return (x > y) - (x < y);
 }
 
+// Checks membership in the immutable sorted grant address array.
+static bool klet_grant_contains(const u64 *pages, size_t count, u64 paddr)
+{
+	if (count && paddr >= pages[0]) {
+		u64 index = (paddr - pages[0]) >> PAGE_SHIFT;
+
+		// Only an exact match establishes ownership, even across grant holes.
+		if (index < count) {
+			index = array_index_nospec(index, count);
+			if (pages[index] == paddr)
+				return true;
+		}
+	}
+	// Keep the known comparator inline instead of calling it through a pointer.
+	return __inline_bsearch(&paddr, pages, count, sizeof(paddr),
+				compare_paddr) != NULL;
+}
+
 bool klet_owns_frame(struct klet_inst *inst, u64 paddr)
 {
-	return bsearch(&paddr, inst->grant_pages,
-		       inst->memory_initial >> PAGE_SHIFT, sizeof(paddr),
-		       compare_paddr) != NULL;
+	return klet_grant_contains(inst->grant_pages,
+				   inst->memory_initial >> PAGE_SHIFT, paddr);
+}
+
+// Tests prefix hits, fragmented grants and rejected addresses before test boots.
+int klet_test_grant_lookup(void)
+{
+	static const u64 pages[] = { 0x2000, 0x3000, 0x4000, 0x8000, 0x9000 };
+	static const struct {
+		u64 paddr;
+		bool is_present;
+	} cases[] = {
+		{ .paddr = 0x0, .is_present = false },
+		{ .paddr = 0x1000, .is_present = false },
+		{ .paddr = 0x2000, .is_present = true },
+		{ .paddr = 0x2001, .is_present = false },
+		{ .paddr = 0x3000, .is_present = true },
+		{ .paddr = 0x4000, .is_present = true },
+		{ .paddr = 0x5000, .is_present = false },
+		{ .paddr = 0x6000, .is_present = false },
+		{ .paddr = 0x8000, .is_present = true },
+		{ .paddr = 0x9000, .is_present = true },
+		{ .paddr = 0xa000, .is_present = false },
+		{ .paddr = U64_MAX, .is_present = false },
+	};
+	size_t i;
+
+	if (klet_grant_contains(NULL, 0, 0))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		if (klet_grant_contains(pages, ARRAY_SIZE(pages),
+					cases[i].paddr) !=
+		    cases[i].is_present) {
+			pr_err("kernelet: grant lookup self-test failed at case %zu\n",
+			       i);
+			return -EINVAL;
+		}
+	}
+	pr_info("kernelet: grant lookup self-test passed\n");
+	return 0;
 }
 
 static void free_grant(u64 *pages, unsigned long count)
@@ -911,18 +969,15 @@ static void klet_fold_counters(struct klet_inst *inst)
 	if (mfrom)
 		for (i = 0; i < sizeof(t->mem) / sizeof(atomic64_t); i++)
 			atomic64_add(atomic64_read(&mfrom[i]), &mto[i]);
-	if (atomic_read(&inst->longest_defer_us) >
-	    atomic_read(&t->longest_defer_us))
-		atomic_set(&t->longest_defer_us,
-			   atomic_read(&inst->longest_defer_us));
-	if (atomic_read(&inst->longest_tick_gap_us) >
-	    atomic_read(&t->longest_tick_gap_us))
-		atomic_set(&t->longest_tick_gap_us,
-			   atomic_read(&inst->longest_tick_gap_us));
+	klet_atomic_max(&t->longest_defer_us,
+			(u32)atomic_read(&inst->longest_defer_us));
+	klet_atomic_max(&t->longest_tick_gap_us,
+			(u32)atomic_read(&inst->longest_tick_gap_us));
 	for (f = 0;
 	     f < min(atomic_read(&inst->forced_recorded), KLET_FORCED_RECORDS);
 	     f++) {
-		int j = atomic_inc_return(&t->forced_recorded) - 1;
+		int j = atomic_fetch_add_unless(&t->forced_recorded, 1,
+						KLET_FORCED_RECORDS);
 
 		if (j < KLET_FORCED_RECORDS)
 			t->forced_rec[j] = inst->forced_rec[f];

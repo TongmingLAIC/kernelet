@@ -1,0 +1,82 @@
+kernelet: scoped first allocation attempt before guest cache reclamation
+
+Experimental Linux 6.12 allocation policy; preserves normal final allocation.
+---
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1679,7 +1679,7 @@
+ #define PF_USED_MATH		0x00002000	/* If unset the fpu must be initialized before use */
+ #define PF_USER_WORKER		0x00004000	/* Kernel thread cloned from userspace thread */
+ #define PF_NOFREEZE		0x00008000	/* This thread should not be frozen */
+-#define PF__HOLE__00010000	0x00010000
++#define PF_MEMALLOC_TRY		0x00010000	// Scoped allocation without direct reclaim.
+ #define PF_KSWAPD		0x00020000	/* I am kswapd */
+ #define PF_MEMALLOC_NOFS	0x00040000	/* All allocations inherit GFP_NOFS. See memalloc_nfs_save() */
+ #define PF_MEMALLOC_NOIO	0x00080000	/* All allocations inherit GFP_NOIO. See memalloc_noio_save() */
+--- a/include/linux/sched/mm.h
++++ b/include/linux/sched/mm.h
+@@ -251,7 +251,8 @@
+ {
+ 	unsigned int pflags = READ_ONCE(current->flags);
+ 
+-	if (unlikely(pflags & (PF_MEMALLOC_NOIO | PF_MEMALLOC_NOFS | PF_MEMALLOC_PIN))) {
++	if (unlikely(pflags & (PF_MEMALLOC_NOIO | PF_MEMALLOC_NOFS | PF_MEMALLOC_PIN |
++			      PF_MEMALLOC_TRY))) {
+ 		/*
+ 		 * NOIO implies both NOIO and NOFS and it is a weaker context
+ 		 * so always make sure it makes precedence
+@@ -263,6 +264,13 @@
+ 
+ 		if (pflags & PF_MEMALLOC_PIN)
+ 			flags &= ~__GFP_MOVABLE;
++
++		// Nested allocations must return before direct reclaim or OOM.
++		// This scope is only valid for paths without `__GFP_NOFAIL`.
++		if (pflags & PF_MEMALLOC_TRY) {
++			flags &= ~__GFP_DIRECT_RECLAIM;
++			flags |= __GFP_NOMEMALLOC;
++		}
+ 	}
+ 	return flags;
+ }
+@@ -339,6 +347,26 @@
+ 	current->flags &= ~flags;
+ }
+ 
++// Starts a fallible allocation scope without direct reclaim or OOM.
++// Nested page allocations and memcg charges inherit the restriction.
++// Kernel locks may still sleep; background reclaim remains permitted.
++// This does not grant access to emergency reserves or bypass accounting.
++//
++// Only use for audited allocation paths that accept failure and never pass
++// `__GFP_NOFAIL`, enter a `PF_MEMALLOC` scope, or fork within this scope.
++// Pair with `memalloc_try_restore()` on the same task, including failures.
++// Nested scopes are supported; host preemption and migration are allowed.
++static inline unsigned int memalloc_try_save(void)
++{
++	return memalloc_flags_save(PF_MEMALLOC_TRY);
++}
++
++// Restores the allocation policy saved by `memalloc_try_save()`.
++static inline void memalloc_try_restore(unsigned int flags)
++{
++	memalloc_flags_restore(flags);
++}
++
+ /**
+  * memalloc_noio_save - Marks implicit GFP_NOIO allocation scope.
+  *
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2167,6 +2167,11 @@
+ 	bool drained = false;
+ 	bool raised_max_event = false;
+ 	unsigned long pflags;
++
++	// Slab charges can reuse existing pages and bypass the page allocator.
++	// Apply the scoped restriction here as well, before any reclaim or OOM.
++	if (unlikely(current->flags & PF_MEMALLOC_TRY))
++		gfp_mask = current_gfp_context(gfp_mask);
+ 
+ retry:
+ 	if (consume_stock(memcg, nr_pages))

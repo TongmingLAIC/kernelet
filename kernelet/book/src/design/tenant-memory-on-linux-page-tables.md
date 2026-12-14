@@ -227,7 +227,7 @@ The rewrite is one store, so a lockless reader on another virtual CPU never sees
 
 Two more services complete the set.
 
-**`vm_activate(space)`** only records the space in the virtual CPU's record, where the hooks of chapter 10 find it, and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.
+**`vm_activate(space)`** installs the carrier mm and records the active space. It defers last-user teardown of the previous mm and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.
 
 **`vm_destroy(space)`** clears the whole area, waits for calls in flight, and drops the endovisor's reference on the address space.
 
@@ -289,7 +289,7 @@ A fault from Linux's own kernel-mode access to tenant memory is failed, never re
 | `cursor.unmap(len)` | reads the entries first (next chapter); `vm_unmap` | `zap_vma_ptes()`, which flushes |
 | `cursor.protect_next(len, op)` | `vm_protect` for the one page, if the bits changed | `apply_to_page_range()` with `pte_modify()`; no flush |
 | `flusher.dispatch_tlb_flush()` | `vm_flush` per range | `flush_tlb_mm_range()` |
-| `vm_space.activate()` | `vm_activate` | records it; the carrier adopts the space at the next `user_run` |
+| `vm_space.activate()` | `vm_activate` | installs the carrier mm immediately; previous last-user teardown is deferred |
 | a tenant page fault | nothing until `user_run` returns | `fault` or `pfn_mkwrite` records and returns |
 | the space is dropped | `vm_destroy`, later (next chapter) | zap everything, drop the reference |
 

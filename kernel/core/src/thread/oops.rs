@@ -35,9 +35,9 @@ pub(crate) struct OopsInfo {
 
 /// Executes the given function and catches any panics that occur.
 ///
-/// All the panics in the given function will be regarded as oops. If a oops
-/// happens, this function returns `None`. Otherwise, it returns the return
-/// value of the given function.
+/// All panics in the given function are regarded as oops.
+/// A caught oops returns `Err(OopsInfo)`.
+/// Successful execution returns `Ok(value)` containing the function's result.
 ///
 /// If the kernel is configured to panic on oops, this function will not return
 /// when a oops happens.
@@ -64,6 +64,33 @@ where
             Err(*info)
         }
     }
+}
+
+/// Protects a callback without installing an unreachable unwind boundary.
+/// The current policy is immutable during user execution. With panic-on-oops,
+/// the panic handler below aborts before starting any unwind. A future runtime
+/// policy setter must retain an unwind boundary even across a policy change.
+#[cfg(feature = "kernelet")]
+#[inline]
+pub(super) fn catch_user_event<F, R>(f: F) -> Result<R, OopsInfo>
+where
+    F: FnOnce() -> R,
+{
+    if PANIC_ON_OOPS.load(Ordering::Relaxed) {
+        Ok(f())
+    } else {
+        catch_user_event_slow(f)
+    }
+}
+
+#[cfg(feature = "kernelet")]
+#[cold]
+#[inline(never)]
+fn catch_user_event_slow<F, R>(f: F) -> Result<R, OopsInfo>
+where
+    F: FnOnce() -> R,
+{
+    catch_panics_as_oops(f)
 }
 
 /// The maximum number of oops allowed before the kernel panics.

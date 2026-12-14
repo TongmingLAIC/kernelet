@@ -6,8 +6,9 @@ use core::{marker::PhantomData, ops::Range};
 
 use super::{allocator, AnyFrameMeta, Frame};
 use crate::mm::{
+    self,
     io::{Infallible, VmReader, VmWriter},
-    paddr_to_vaddr, HasPaddr, HasSize, Paddr, PAGE_SIZE,
+    HasPaddr, HasSize, Paddr, PAGE_SIZE,
 };
 
 /// A contiguous run of frames of the grant; holds one reference on each.
@@ -44,7 +45,7 @@ impl<M: AnyFrameMeta + ?Sized> From<Frame<M>> for Segment<M> {
 impl<M: AnyFrameMeta + ?Sized> Clone for Segment<M> {
     fn clone(&self) -> Self {
         for addr in self.range.clone().step_by(PAGE_SIZE) {
-            allocator::inc_ref(addr);
+            allocator::inc_ref(allocator::index(addr).unwrap());
         }
         Self::from_range(self.range.clone())
     }
@@ -77,7 +78,7 @@ impl<M: AnyFrameMeta + ?Sized> Iterator for Segment<M> {
     fn next(&mut self) -> Option<Self::Item> {
         if self.range.start < self.range.end {
             // The segment's reference on this frame becomes the handle's.
-            let frame = Frame::<M>::from_raw_unchecked(self.range.start);
+            let frame = Frame::<M>::from_index(allocator::index(self.range.start).unwrap());
             self.range.start += PAGE_SIZE;
             Some(frame)
         } else {
@@ -91,7 +92,7 @@ impl<M: AnyFrameMeta + ?Sized> Drop for Segment<M> {
         let mut p = self.range.start;
         while p < self.range.end {
             // SAFETY: the segment owns one reference per frame in this range.
-            unsafe { allocator::dec_ref(p) };
+            unsafe { allocator::dec_ref(allocator::index(p).unwrap()) };
             p += PAGE_SIZE;
         }
     }
@@ -104,11 +105,11 @@ impl<M: super::untyped::AnyUFrameMeta + ?Sized> super::super::io::util::HasVmRea
 
     fn reader(&self) -> VmReader<'_, Infallible> {
         // SAFETY: The segment holds the entire contiguous range.
-        unsafe { VmReader::from_kernel_range(paddr_to_vaddr(self.paddr()), self.size()) }
+        unsafe { VmReader::from_kernel_range(mm::paddr_to_vaddr(self.paddr()), self.size()) }
     }
 
     fn writer(&self) -> VmWriter<'_, Infallible> {
         // SAFETY: The segment owns references to each untyped frame in the range.
-        unsafe { VmWriter::from_kernel_range(paddr_to_vaddr(self.paddr()), self.size()) }
+        unsafe { VmWriter::from_kernel_range(mm::paddr_to_vaddr(self.paddr()), self.size()) }
     }
 }

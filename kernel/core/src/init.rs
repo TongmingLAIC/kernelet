@@ -148,6 +148,9 @@ fn ap_idle_loop() {
 fn first_kthread() {
     println!("Spawn the first kernel thread");
 
+    #[cfg(feature = "sync-bench")]
+    crate::sync_bench::run();
+
     let init_mnt_ns = MountNamespace::get_init_singleton();
     let fs_resolver = init_mnt_ns.new_path_resolver();
     init_in_first_kthread(&fs_resolver);

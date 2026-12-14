@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{collections::BinaryHeap, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     cmp::{self, Reverse},
     sync::atomic::{AtomicU64, Ordering},
@@ -23,6 +23,12 @@ use crate::{
     sched::nice::{Nice, NiceValue},
     thread::AsThread,
 };
+
+mod heap;
+
+use self::heap::IndexedHeap;
+
+const MIGRATION_SCAN_BUDGET: usize = 8;
 
 const WEIGHT_0: u64 = 1024;
 
@@ -219,14 +225,15 @@ impl Ord for FairQueueItem {
 ///
 /// See [`FairAttr`] for the explanation of vruntimes and scheduling periods.
 ///
-/// The structure contains a `BTreeSet` to store the threads in the run queue to
-/// ensure the efficiency for finding next-to-run threads.
+/// A binary heap orders runnable threads and supports indexed removal so an
+/// idle CPU can inspect a bounded range of migration candidates.
 #[derive(Debug)]
 pub(super) struct FairClassRq {
     #[expect(unused)]
     cpu: CpuId,
     /// The ready-to-run threads.
-    entities: BinaryHeap<Reverse<FairQueueItem>>,
+    entities: IndexedHeap<Reverse<FairQueueItem>>,
+    migration_cursor: usize,
     /// The minimum of vruntime in the run queue. Serves as the initial
     /// value of newly-enqueued threads.
     min_vruntime: u64,
@@ -237,10 +244,65 @@ impl FairClassRq {
     pub(crate) fn new(cpu: CpuId) -> Self {
         Self {
             cpu,
-            entities: BinaryHeap::new(),
+            entities: IndexedHeap::new(),
+            migration_cursor: 0,
             min_vruntime: 0,
             total_weight: 0,
         }
+    }
+
+    /// Takes an eligible queued task and rebases its virtual runtime.
+    pub(super) fn take_for_migration(
+        &mut self,
+        destination: CpuId,
+        destination_rq: &Self,
+    ) -> Option<Arc<Task>> {
+        let count = self.entities.len();
+        if count == 0 {
+            return None;
+        }
+        let mut selected = None;
+        for _ in 0..count.min(MIGRATION_SCAN_BUDGET) {
+            let index = self.migration_cursor % count;
+            self.migration_cursor = (index + 1) % count;
+            let Reverse(FairQueueItem(task, _)) = self.entities.get(index)?;
+            let thread = task.as_thread().unwrap();
+            if !task.is_running()
+                && thread
+                    .atomic_cpu_affinity()
+                    .contains(destination, Ordering::Relaxed)
+            {
+                selected = Some(index);
+                break;
+            }
+        }
+        let task = self.take_at(selected?)?;
+        let attr = &task.as_thread().unwrap().sched_attr().fair;
+        // Queue clocks advance independently. Copy the task's relative lag,
+        // rather than carrying a source queue's absolute clock to an idle CPU.
+        let lag = attr
+            .vruntime
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.min_vruntime);
+        attr.vruntime.store(
+            destination_rq.min_vruntime.saturating_add(lag),
+            Ordering::Relaxed,
+        );
+        Some(task)
+    }
+
+    fn take_at(&mut self, index: usize) -> Option<Arc<Task>> {
+        let Reverse(FairQueueItem(entity, _)) = self.entities.remove(index)?;
+
+        let sched_attr = entity.as_thread().unwrap().sched_attr();
+        let (old_weight, _weight) = sched_attr.fair.fetch_weight();
+        // Equals to:
+        //
+        // self.total_weight = self.total_weight + weight - old_weight;
+        // self.total_weight -= weight;
+        self.total_weight -= old_weight;
+
+        Some(entity)
     }
 
     /// The scheduling period is calculated as the maximum of the following two values:
@@ -304,17 +366,7 @@ impl SchedClassRq for FairClassRq {
     }
 
     fn pick_next(&mut self) -> Option<Arc<Task>> {
-        let Reverse(FairQueueItem(entity, _)) = self.entities.pop()?;
-
-        let sched_attr = entity.as_thread().unwrap().sched_attr();
-        let (old_weight, _weight) = sched_attr.fair.fetch_weight();
-        // Equals to:
-        //
-        // self.total_weight = self.total_weight + weight - old_weight;
-        // self.total_weight -= weight;
-        self.total_weight -= old_weight;
-
-        Some(entity)
+        self.take_at(0)
     }
 
     fn update_current(
@@ -342,5 +394,76 @@ impl SchedClassRq for FairClassRq {
             }
             UpdateFlags::Exit => !self.is_empty(),
         }
+    }
+}
+
+#[cfg(ktest)]
+mod migration_tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::thread::kernel_thread::ThreadOptions;
+
+    #[ktest]
+    fn migration_finds_an_allowed_worker_behind_a_pinned_heap_root() {
+        if num_cpus() < 2 {
+            return;
+        }
+        let (source_cpu, destination_cpu) = (CpuId::new(0), CpuId::new(1));
+        let mut source = FairClassRq::new(source_cpu);
+        let destination = FairClassRq::new(destination_cpu);
+        let pinned = ThreadOptions::new(|| {})
+            .cpu_affinity(source_cpu.into())
+            .build();
+        let movable = ThreadOptions::new(|| {}).build();
+        movable
+            .as_thread()
+            .unwrap()
+            .sched_attr()
+            .fair
+            .vruntime
+            .store(1, Ordering::Relaxed);
+        source.enqueue(pinned.clone(), Some(EnqueueFlags::Wake));
+        source.enqueue(movable.clone(), Some(EnqueueFlags::Wake));
+        let selected = source
+            .take_for_migration(destination_cpu, &destination)
+            .unwrap();
+        assert!(Arc::ptr_eq(&selected, &movable));
+        assert!(Arc::ptr_eq(&source.pick_next().unwrap(), &pinned));
+    }
+
+    #[ktest]
+    fn migration_preserves_relative_runtime_instead_of_the_source_clock() {
+        if num_cpus() < 2 {
+            return;
+        }
+        let mut source = FairClassRq::new(CpuId::new(0));
+        let mut destination = FairClassRq::new(CpuId::new(1));
+        source.min_vruntime = 10_000_000;
+        destination.min_vruntime = 100;
+        let task = ThreadOptions::new(|| {}).build();
+        task.as_thread()
+            .unwrap()
+            .sched_attr()
+            .fair
+            .vruntime
+            .store(10_000_007, Ordering::Relaxed);
+        source.enqueue(task.clone(), Some(EnqueueFlags::Wake));
+        let moved = source
+            .take_for_migration(CpuId::new(1), &destination)
+            .unwrap();
+        destination.enqueue(moved, Some(EnqueueFlags::Wake));
+        assert_eq!(
+            task.as_thread()
+                .unwrap()
+                .sched_attr()
+                .fair
+                .vruntime
+                .load(Ordering::Relaxed),
+            107
+        );
+        assert_eq!(source.len(), 0);
+        assert_eq!(source.total_weight, 0);
+        assert_eq!(destination.len(), 1);
     }
 }

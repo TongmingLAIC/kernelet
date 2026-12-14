@@ -268,3 +268,6 @@ macro_rules! if_tdx_enabled {
 }
 
 pub use if_tdx_enabled;
+
+mod bench_counter;
+pub use bench_counter::read_tsc_ordered;

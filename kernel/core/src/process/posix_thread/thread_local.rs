@@ -2,13 +2,19 @@
 
 use core::cell::{Cell, Ref, RefCell, RefMut};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(feature = "kernelet"))]
+use ostd::arch::cpu::context::FpuContext;
+#[cfg(all(target_arch = "x86_64", not(feature = "kernelet")))]
 use ostd::arch::cpu::context::{FsBase, GsBase};
-use ostd::{
-    arch::cpu::context::FpuContext, irq::DisabledLocalIrqGuard, sync::RwArc, task::CurrentTask,
-};
+use ostd::{irq::DisabledLocalIrqGuard, sync::RwArc, task::CurrentTask};
 
-use super::{RobustListHead, cpu_sync::CpuSync};
+use super::RobustListHead;
+#[cfg(not(feature = "kernelet"))]
+use super::cpu_sync::CpuSync;
+#[cfg(feature = "kernelet")]
+use super::schedule_state::ScheduleState;
+#[cfg(feature = "kernelet")]
+pub(crate) use super::supp_user_context::SuppUserContext;
 use crate::{
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
     prelude::*,
@@ -41,7 +47,10 @@ pub(crate) struct ThreadLocal {
     fs: RefCell<Option<Arc<ThreadFsInfo>>>,
 
     // Supplementary userspace CPU context.
+    #[cfg(not(feature = "kernelet"))]
     supp_user_context: SuppUserContext,
+    #[cfg(feature = "kernelet")]
+    schedule_state: Arc<ScheduleState>,
 
     // Signal.
     /// Stack address, size, and flags for the signal handler.
@@ -66,7 +75,8 @@ impl ThreadLocal {
         vmar: VmarHandle,
         file_table: RwArc<FileTable>,
         fs: Arc<ThreadFsInfo>,
-        supp_user_context: SuppUserContext,
+        #[cfg(not(feature = "kernelet"))] supp_user_context: SuppUserContext,
+        #[cfg(feature = "kernelet")] schedule_state: Arc<ScheduleState>,
         user_ns: Arc<UserNamespace>,
         ns_proxy: Arc<NsProxy>,
     ) -> Self {
@@ -78,7 +88,10 @@ impl ThreadLocal {
             robust_list: RefCell::new(None),
             file_table: RefCell::new(Some(file_table)),
             fs: RefCell::new(Some(fs)),
+            #[cfg(not(feature = "kernelet"))]
             supp_user_context,
+            #[cfg(feature = "kernelet")]
+            schedule_state,
             sig_stack: RefCell::new(SigStack::default()),
             sig_mask_saved: Cell::new(None),
             orig_syscall_ret: Cell::new(None),
@@ -95,8 +108,35 @@ impl ThreadLocal {
         &self.clear_child_tid
     }
 
-    pub(crate) fn vmar(&self) -> &RefCell<Option<VmarHandle>> {
-        &self.vmar
+    /// Borrows the current VMAR without exposing unsynchronized replacement.
+    pub(crate) fn vmar(&self) -> Ref<'_, Option<VmarHandle>> {
+        self.vmar.borrow()
+    }
+
+    /// Replaces the owning VMAR and its scheduler snapshot with IRQs disabled.
+    ///
+    /// The caller must activate the new VMAR before dropping `guard` and retain
+    /// the returned owning handle until the replacement has been published.
+    pub(crate) fn replace_vmar(
+        &self,
+        vmar: VmarHandle,
+        _guard: &DisabledLocalIrqGuard,
+    ) -> VmarHandle {
+        #[cfg(feature = "kernelet")]
+        let snapshot = vmar.clone_arc();
+        let old = self.vmar.borrow_mut().replace(vmar).unwrap();
+        #[cfg(feature = "kernelet")]
+        drop(self.schedule_state.replace_vmar(Some(snapshot), _guard));
+        old
+    }
+
+    /// Removes the VMAR from both task and scheduler state before releasing it.
+    pub(crate) fn take_vmar(&self) -> Option<VmarHandle> {
+        let _guard = ostd::irq::disable_local();
+        let old = self.vmar.borrow_mut().take();
+        #[cfg(feature = "kernelet")]
+        drop(self.schedule_state.replace_vmar(None, &_guard));
+        old
     }
 
     /// Executes the closure with the page fault handler disabled.
@@ -183,7 +223,14 @@ impl ThreadLocal {
     }
 
     pub(crate) fn supp_user_context(&self) -> &SuppUserContext {
-        &self.supp_user_context
+        #[cfg(feature = "kernelet")]
+        {
+            &self.schedule_state.user_context
+        }
+        #[cfg(not(feature = "kernelet"))]
+        {
+            &self.supp_user_context
+        }
     }
 
     pub(crate) fn sig_stack(&self) -> &RefCell<SigStack> {
@@ -196,7 +243,7 @@ impl ThreadLocal {
 
     /// Returns the original syscall-return register value
     /// for the most recent kernel entry.
-    pub(in crate::process) fn orig_syscall_ret(&self) -> Option<usize> {
+    pub(crate) fn orig_syscall_ret(&self) -> Option<usize> {
         self.orig_syscall_ret.get()
     }
 
@@ -257,6 +304,7 @@ impl ThreadLocal {
 /// In conclusion,
 /// dividing userspace CPU states into `UserContext` and `SuppUserContext`
 /// allows for better performance.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) struct SuppUserContext {
     fpu: CpuSync<FpuContext>,
     #[cfg(target_arch = "x86_64")]
@@ -265,6 +313,7 @@ pub(crate) struct SuppUserContext {
     gs_base: CpuSync<GsBase>,
 }
 
+#[cfg(not(feature = "kernelet"))]
 impl SuppUserContext {
     pub(crate) fn new() -> Self {
         Self {

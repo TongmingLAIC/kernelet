@@ -73,11 +73,11 @@ static struct linux_binfmt klet_format;
  * preemption count. On is the design; off is the control for the experiment that
  * shows what it buys.
  */
-bool klet_mirror = true;
+bool klet_mirror = false;
 module_param(klet_mirror, bool, 0444);
 MODULE_PARM_DESC(
 	klet_mirror,
-	"mirror the kernelet's guard depth into Linux's preemption count (default on)");
+	"legacy preemption mirror parameter (must be off for this ABI)");
 
 /*
  * The test hook, off by default and no part of the design. With
@@ -172,10 +172,9 @@ int klet_publish_host_offsets(struct klet_inst *inst)
 	inst->boot.gs_current_task = off_cur;
 	inst->boot.gs_preempt_count = off_pc;
 	inst->boot.task_hooks_off = offsetof(struct task_struct, carrier_hooks);
-	inst->boot.hooks_vrec_off = offsetof(struct klet_carrier, vrec) -
-				    offsetof(struct klet_carrier, hooks);
+	inst->boot.hooks_vrec_off = 0;
 
-	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, gs:preempt_count %#llx, task->carrier_hooks +%llu, hooks->vrec +%llu\n",
+	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, gs:preempt_count %#llx, task->carrier_hooks +%llu, reserved local offset %llu\n",
 		inst->slot, inst->boot.gs_current_task,
 		inst->boot.gs_preempt_count, inst->boot.task_hooks_off,
 		inst->boot.hooks_vrec_off);
@@ -360,7 +359,7 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	inst->vcpus[vcpu] = c;
 	// A holder can queue console input before the boot carrier arrives.
 	if (vcpu == 0 && !kfifo_is_empty(&inst->console_input))
-		atomic_or(KLET_VIRQ_CONSOLE, &c->vrec.pending);
+		atomic_or(KLET_VIRQ_CONSOLE, &c->vrec->pending);
 	inst->vslot[vcpu].pid = current->pid;
 	first = !inst->started;
 	inst->started = true;
@@ -585,6 +584,11 @@ static int __init klet_init(void)
 {
 	int err;
 
+	if (klet_mirror) {
+		pr_err("kernelet: this image ABI requires klet_mirror=0\n");
+		return -EINVAL;
+	}
+
 	/*
 	 * With vsyscall emulation, a tenant that jumps to the vsyscall page
 	 * faults, and Linux's fault handler runs gettimeofday, time or getcpu
@@ -599,6 +603,19 @@ static int __init klet_init(void)
 	return -EINVAL;
 #endif
 
+	// The maintenance entry uses the legacy IDT/IRETQ stack contract.
+	// FRED requires a separate entry and return protocol, even at CPL 0.
+#ifdef CONFIG_X86_FRED
+	pr_err("kernelet: maintenance entry requires CONFIG_X86_FRED=n\n");
+	return -EINVAL;
+#endif
+
+	if (klet_test_hooks) {
+		err = klet_test_grant_lookup();
+		if (err)
+			return err;
+	}
+
 	err = klet_fpu_init();
 	if (err)
 		return err;
@@ -607,6 +624,11 @@ static int __init klet_init(void)
 	klet_wq = alloc_workqueue("endovisor", WQ_UNBOUND, 0);
 	if (!klet_wq)
 		return -ENOMEM;
+	err = klet_local_init();
+	if (err) {
+		destroy_workqueue(klet_wq);
+		return err;
+	}
 
 	klet_evict_init();
 	klet_watch_init();
@@ -618,6 +640,7 @@ static int __init klet_init(void)
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
+		klet_local_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -641,6 +664,7 @@ static void __exit klet_exit(void)
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
+	klet_local_exit();
 
 	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
 		if (klet_sandboxes[i])
@@ -675,7 +699,7 @@ static void __exit klet_exit(void)
 		atomic_read(&t->n.fires_redirected),
 		atomic_read(&t->n.fires_elsewhere),
 		atomic_read(&t->n.fires_masked));
-	pr_info("kernelet: STATS sandboxes=%d deferrals=%d longest_defer_us=%d longest_tick_gap_us=%d forced_yields=%d bad_preempt=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d mirror_fault=%d stolen_ms=%d kstacks=%d\n",
+	pr_info("kernelet: STATS sandboxes=%d deferrals=%d longest_defer_us=%d longest_tick_gap_us=%d forced_yields=%d bad_preempt=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d mirror_fault=%d stolen_ms=%d kstacks=%d host_guard_preempts=%d\n",
 		atomic_read(&t->sandboxes), atomic_read(&t->n.deferrals),
 		atomic_read(&t->longest_defer_us),
 		atomic_read(&t->longest_tick_gap_us),
@@ -684,9 +708,16 @@ static void __exit klet_exit(void)
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),
 		atomic_read(&t->n.fpu_swaps), atomic_read(&t->n.fpu_rejects),
 		atomic_read(&t->n.mirror_faults), atomic_read(&t->n.stolen_ms),
-		atomic_read(&t->kstack_total));
+		atomic_read(&t->kstack_total),
+		atomic_read(&t->n.host_guard_preempts));
 	{
 		struct klet_mem_stats *m = &t->mem;
+
+		pr_info("kernelet: BATCHSTATS map_batches=%lld protect_batches=%lld batch_maps=%lld batch_protects=%lld\n",
+			atomic64_read(&m->map_batches),
+			atomic64_read(&m->protect_batches),
+			atomic64_read(&m->batch_maps),
+			atomic64_read(&m->batch_protects));
 
 		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld protected=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
 			atomic64_read(&m->faults), atomic64_read(&m->mkwrites),

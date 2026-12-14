@@ -26,3 +26,10 @@ pub use self::{
 pub(crate) fn init() {
     rcu::init();
 }
+
+/// Runs callbacks after the RCU monitor releases its lock.
+fn dispatch_rcu_callbacks(callbacks: rcu::Callbacks) {
+    for callback in callbacks {
+        callback();
+    }
+}

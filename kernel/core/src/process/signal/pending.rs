@@ -130,14 +130,16 @@ impl HandlePendingSignal for PosixThread {
 
 fn has_pending_signal(posix_thread: &PosixThread, process: &Process) -> bool {
     // Fast path: No signals are pending.
-    if posix_thread.sig_queues().is_empty() && process.sig_queues().is_empty() {
+    let blocked = posix_thread.sig_mask();
+    if !posix_thread.sig_queues().has_unblocked(blocked)
+        && !process.sig_queues().has_unblocked(blocked)
+    {
         return false;
     }
 
     // Slow path: Some signals are pending.
     let sig_dispositions = process.sig_dispositions().lock();
     let sig_dispositions = sig_dispositions.lock();
-    let blocked = posix_thread.sig_mask();
 
     posix_thread
         .sig_queues()

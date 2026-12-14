@@ -14,7 +14,7 @@
 //! - `func`: mapped pages need no Linux fault (E2), one tenant fault maps a
 //!   whole fault-around window (E2), a protection change leaves the entries
 //!   present (E3), a map under a preemption guard is legal because the service
-//!   lifts the mirror (E4), and a page without read permission goes through
+//!   sleeps without host mirroring (E4), and a page without read permission goes through
 //!   the withheld set and back (E10);
 //! - `r2`: a host memory service sleeps under a guest spin lock without
 //!   switching guest tasks (E5);
@@ -62,8 +62,8 @@ use ostd::{
     klet::{self, MemStats},
     mm::{
         tlb::TlbFlushOp, CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite,
-        FrameAllocOptions, HasPaddr, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem,
-        VmReader, VmSpace, VmWriter, PAGE_SIZE,
+        FrameAllocOptions, HasPaddr, Paddr, PageFlags, PageProperty, UFrame, Vaddr, VmIo,
+        VmQueriedItem, VmReader, VmSpace, VmWriter, PAGE_SIZE,
     },
     power::{poweroff, ExitCode},
     prelude::*,
@@ -768,8 +768,61 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     );
 }
 
+/// Keeps frame metadata alive through segment, borrowed and erased handles.
+fn check_frame_ownership() {
+    struct PageTag {
+        paddr: Paddr,
+        drops: Arc<AtomicUsize>,
+    }
+
+    ostd::impl_untyped_frame_meta_for!(PageTag);
+
+    impl Drop for PageTag {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let before = stats().frames_in_use;
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut segment = FrameAllocOptions::new()
+        .alloc_segment_with(3, |paddr| PageTag {
+            paddr,
+            drops: drops.clone(),
+        })
+        .unwrap();
+    let first_addr = segment.paddr();
+    let sibling = segment.clone();
+    let first = segment.next().unwrap();
+    assert_eq!(first.paddr(), first_addr);
+    assert_eq!(first.meta().paddr, first_addr);
+    assert_eq!(first.reference_count(), 2);
+
+    let cloned = {
+        let borrowed = first.borrow();
+        assert_eq!(borrowed.reference_count(), 2);
+        (*borrowed).clone()
+    };
+    assert_eq!(cloned, first);
+    assert!(Arc::ptr_eq(&cloned.meta().drops, &drops));
+    let erased: UFrame = cloned.into();
+    assert_eq!(erased.paddr(), first_addr);
+    assert_eq!(erased.reference_count(), 3);
+    drop(first);
+    drop(segment);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    drop(sibling);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert_eq!(erased.reference_count(), 1);
+    drop(erased);
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(stats().frames_in_use, before);
+    println!("MEM-RESULT frame-ownership metadata_drops=3");
+}
+
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
+    check_frame_ownership();
     let mut t = new_tenant();
 
     // E2a: map 2 MiB eagerly, then the tenant touches every page.
@@ -881,8 +934,8 @@ fn func_main() {
         bad
     );
     expect(
-        "E4: map under a preempt guard, mirror lifted, mapping correct, no kernelet switch",
-        d.maps == 1 && d.lifted == 1 && sw_in == sw0 && bad == 0,
+        "E4: map under a preempt guard without host mirroring, mapping correct, no kernelet switch",
+        d.maps == 1 && d.lifted == 0 && sw_in == sw0 && bad == 0,
         format_args!(
             "(lifted {}, switches {}, mismatches {})",
             d.lifted,
@@ -1002,7 +1055,7 @@ fn r2_main() {
     let unmapped = unmap_pages(&space, REGION_Q, 1);
     expect(
         "E5: host sleep while holding a guest spin lock",
-        d.maps == 1 && d.lifted == 1 && sw0 == sw1 && unmapped == 1,
+        d.maps == 1 && d.lifted == 0 && sw0 == sw1 && unmapped == 1,
         format_args!(
             "maps={} lifted={} switches={} unmapped={}",
             d.maps,
@@ -1119,29 +1172,11 @@ fn perf_main() {
 
 const BIG_PAGES: usize = 16384; // 64 MiB
 
-/// The tree's `cow_copy_pt` (`fork.rs:81-131` at `ab9a4cfdc`, its doc comment
-/// from 74), RAM only.
+/// Copies mappings through vOSTD's batched cursor operation.
 fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) -> usize {
-    let start_va = src.virt_addr();
-    let end_va = start_va + size;
-    let mut remain = size;
-    let mut copied = 0;
-    let op = |flags: &mut PageFlags, _: &mut CachePolicy| *flags -= PageFlags::W;
-    while let Some(mapped_va) = src.find_next(remain) {
-        let (va, Some(item)) = src.query().unwrap() else {
-            panic!("found a mapped page but the query failed");
-        };
-        debug_assert_eq!(mapped_va, va.start);
-        let VmQueriedItem::MappedRam { frame, mut prop } = item;
-        let frame = (*frame).clone();
-        src.protect_next(end_va - mapped_va, op).unwrap();
-        dst.jump(mapped_va).unwrap();
-        op(&mut prop.flags, &mut prop.cache);
-        dst.map(frame, prop);
-        copied += 1;
-        remain = end_va - src.virt_addr();
-    }
-    copied
+    dst.copy_from(src, size, |flags: &mut PageFlags, _: &mut CachePolicy| {
+        *flags -= PageFlags::W;
+    })
 }
 
 /// The tree's `fork` of a Vmar: per mapping, the child's cursor, then the
@@ -1222,11 +1257,13 @@ fn e9(t: &mut Tenant, pool: &[UFrame], rounds: usize) {
 
         println!(
             "MEM-RESULT e9 copied={} fork_maps={} fork_protects={} fork_flush_alls={} \
-             child_read_faults={} parent_reread_faults={} munmapped={}",
+             map_batches={} protect_batches={} child_read_faults={} parent_reread_faults={} munmapped={}",
             copied,
             d_fork.maps,
             d_fork.protects,
             d_fork.flush_alls,
+            d_fork.map_batches,
+            d_fork.protect_batches,
             faults(&d_child),
             faults(&d_parent),
             n

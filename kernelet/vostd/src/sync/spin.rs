@@ -71,7 +71,23 @@ impl<T: ?Sized, G: SpinGuardian> SpinLock<T, G> {
         // Notice the guard must be created before acquiring the lock.
         let inner_guard = G::guard();
         self.acquire_lock();
-        r2::held_inc();
+        SpinLockGuard {
+            guard: inner_guard,
+            lock: self,
+        }
+    }
+
+    /// Acquires the lock and publishes the first observed contention for a test.
+    ///
+    /// Publication follows a failed acquisition while the lock's guard is active.
+    /// An uncontended acquisition leaves the observer unchanged.
+    #[cfg(feature = "cpu-local-test")]
+    pub fn lock_with_contention_observer(&self, observed: &AtomicBool) -> SpinLockGuard<'_, T, G> {
+        let inner_guard = G::guard();
+        if !self.try_acquire_lock() {
+            observed.store(true, Ordering::Release);
+            self.acquire_lock_slow();
+        }
         SpinLockGuard {
             guard: inner_guard,
             lock: self,
@@ -82,7 +98,6 @@ impl<T: ?Sized, G: SpinGuardian> SpinLock<T, G> {
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T, G>> {
         let inner_guard = G::guard();
         if self.try_acquire_lock() {
-            r2::held_inc();
             let lock_guard = SpinLockGuard {
                 guard: inner_guard,
                 lock: self,
@@ -104,7 +119,17 @@ impl<T: ?Sized, G: SpinGuardian> SpinLock<T, G> {
     /// carrier. Spinning cannot fix that, so the endovisor is asked to run a
     /// sibling vCPU instead. Until it is, this is still an ordinary spin, so
     /// correctness does not depend on the service doing anything.
+    #[inline(always)]
     fn acquire_lock(&self) {
+        if !self.try_acquire_lock() {
+            self.acquire_lock_slow();
+        }
+    }
+
+    /// Waits for a contended lock and helps a descheduled holder make progress.
+    #[cold]
+    #[inline(never)]
+    fn acquire_lock_slow(&self) {
         let mut spins: u32 = 0;
         while !self.try_acquire_lock() {
             core::hint::spin_loop();
@@ -178,7 +203,6 @@ impl<T: ?Sized, G: SpinGuardian> DerefMut for SpinLockGuard<'_, T, G> {
 impl<T: ?Sized, G: SpinGuardian> Drop for SpinLockGuard<'_, T, G> {
     fn drop(&mut self) {
         self.lock.release_lock();
-        r2::held_dec();
     }
 }
 
@@ -191,53 +215,10 @@ impl<T: ?Sized + fmt::Debug, G: SpinGuardian> fmt::Debug for SpinLockGuard<'_, T
 impl<T: ?Sized, G: SpinGuardian> !Send for SpinLockGuard<'_, T, G> {}
 
 // SAFETY: `SpinLockGuard` can be shared between tasks on the same virtual CPU.
-unsafe impl<T: ?Sized + Sync, G: SpinGuardian> Sync for SpinLockGuard<'_, T, G> {}
+unsafe impl<T: ?Sized + Sync, G: SpinGuardian> Sync for SpinLockGuard<'_, T, G> where G::Guard: Sync {}
 
-/// Counts guest spin locks for guest execution boundaries and deferred cleanup.
-/// The carrier can sleep in a host memory service while a lock remains held.
-pub(crate) mod r2 {
-    crate::cpu_local_cell! {
-        static SPIN_HELD: u32 = 0;
-    }
-
-    /// Called with the lock's guard (which pins the vCPU) already taken.
-    #[inline(always)]
-    pub(crate) fn held_inc() {
-        if crate::vcpu::is_up() {
-            SPIN_HELD.store(SPIN_HELD.load() + 1);
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn held_dec() {
-        if crate::vcpu::is_up() {
-            let n = SPIN_HELD.load();
-            SPIN_HELD.store(n.saturating_sub(1));
-        }
-    }
-
-    /// How many spin locks this virtual CPU holds.
-    pub(crate) fn held() -> u32 {
-        if crate::vcpu::is_up() {
-            SPIN_HELD.load()
-        } else {
-            0
-        }
-    }
-
-    /// Idle and user entry require all guest spin locks to have been released.
-    #[inline]
-    #[track_caller]
-    pub(crate) fn assert_no_spin_lock(service: &str) {
-        let held = held();
-        if held != 0 {
-            panic!(
-                "R2 violated: {} was called holding {} kernelet spin lock(s)",
-                service, held
-            );
-        }
-    }
-
+/// Checks execution requirements of sleeping host services.
+pub(crate) mod execution_requirements {
     /// Sleeping memory services and idle require virtual interrupts enabled.
     #[inline]
     #[track_caller]

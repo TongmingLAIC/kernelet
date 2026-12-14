@@ -179,6 +179,11 @@ impl PosixThreadBuilder {
             .unwrap_or_else(|| Arc::new(ThreadFsInfo::new(ns_proxy.mnt_ns().new_path_resolver())));
 
         Arc::new_cyclic(|weak_task| {
+            #[cfg(feature = "kernelet")]
+            let schedule_state = Arc::new(super::schedule_state::ScheduleState::new(
+                supp_user_context,
+                &vmar,
+            ));
             let posix_thread = {
                 let prof_clock = ProfClock::new();
                 let virtual_timer_manager = TimerManager::new(prof_clock.user_clock().clone());
@@ -187,6 +192,8 @@ impl PosixThreadBuilder {
                 PosixThread {
                     process,
                     task: weak_task.clone(),
+                    #[cfg(feature = "kernelet")]
+                    schedule_state: schedule_state.clone(),
                     tid: AtomicU32::new(tid),
                     name: Mutex::new(thread_name),
                     credentials,
@@ -223,7 +230,10 @@ impl PosixThreadBuilder {
                 vmar,
                 file_table,
                 fs,
+                #[cfg(not(feature = "kernelet"))]
                 supp_user_context,
+                #[cfg(feature = "kernelet")]
+                schedule_state,
                 user_ns,
                 ns_proxy,
             );

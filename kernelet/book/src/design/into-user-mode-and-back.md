@@ -1,5 +1,8 @@
 # Into user mode and back
 
+This chapter first follows the suspended `execute` interface used by the Hello World kernel. Full Asterinas uses the retained-root interface described in [the final section](#retained-roots-for-full-kernels). Both dispatch real user syscalls to the kernel proper.
+
+
 Everything is now in place for the hundred-line kernel to run its program. The kernel proper's task calls `execute`, which in vOSTD is the service `user_run`. This chapter follows that call out of the kernelet, through Linux, into user mode, and back in again on the program's first system call. At the end the kernel prints *Hello, world*.
 
 ## Leaving: the `user_run` service
@@ -348,3 +351,15 @@ The build checks that the console file holds the greeting, that the serial log h
 **Recap.** `execute` is the service `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
 
 </div>
+
+## Retained roots for full kernels
+
+A full kernel already keeps its thread context and process reference alive while its user loop runs. Rebuilding that execution path through a coroutine on every syscall adds work without changing ownership. `UserMode::run` instead suspends that root once and registers a task-owned descriptor. Ordinary syscall, exception and kernel-event callbacks use a separate stack area below the root. Only task completion resumes the root to release its normal Rust resources. The concrete contracts are in the [vOSTD API](../vostd/README.md#user-contexts-and-execution) and [endovisor ABI](../endovisor/README.md#user-execution-in-image-abi-65558).
+
+The guest task owns its pinned register context and descriptor. Before a guest switch, vOSTD materializes any general registers that belong to the old carrier frame. After exclusive ownership transfers, it binds the task to the receiving carrier and republishes the descriptor under the scheduler's IRQ transaction. RAX stays canonical in the private context allocation. A callback can therefore block or migrate without retaining the old carrier, and it refreshes carrier-dependent state only after pinning itself again.
+
+Each user return transfers exactly one counted IRQ guard. Its callback consumes that ownership before executing the kernel handler; return preparation acquires a new guard and checks that no caller guard leaked across the boundary. FPU, FS and GS remain lazy per-task caches. Continuous syscalls neither transfer their images nor recopy unchanged TLS values. Address-space activation installs the mm in `vm_activate`; ordinary return does not look up the space again.
+
+A prepared classic 64-bit entry can jump from Linux's entry preparation into the registered syscall callback. This choice depends on carrier state and syscall work, and never on a particular syscall number. Ptrace, seccomp and other entry work retain their existing ordering. All registered syscalls use the same POSIX dispatcher and handler wrapper ABI.
+
+Nonreturning handoffs use jumps rather than leaving unmatched calls in the hardware return predictor. Linux still performs its full exit work and validates SYSRET eligibility. It then returns to the instruction after the original `entry_SYSCALL_64` call, balancing that call before taking the ordinary SYSRET or IRET path. This matters even outside kernel instruction counts: a stale predicted return address can mispredict the user-space libc syscall function's final return. The host's named stack-discard stubs have explicit unwind metadata; ordinary C sibling calls remain subject to objtool's usual frame validation.

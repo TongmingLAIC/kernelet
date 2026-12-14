@@ -16,6 +16,27 @@
  */
 
 #include <linux/linkage.h>
+#include <asm/nospec-branch.h>
+
+.text
+.code64
+
+// Calls a Rust image entry with a SysV-aligned stack and restores the C stack.
+// Linux C callers may use 8-byte stack alignment. Rust requires 16-byte alignment
+// immediately before CALL, independently of the C function's generated prologue.
+// Arguments: entry in RDI, argument zero in RSI, argument one in RDX.
+SYM_FUNC_START(klet_call_guest)
+	pushq	%rbp
+	movq	%rsp, %rbp
+	andq	$-16, %rsp
+	movq	%rdi, %rax
+	movq	%rsi, %rdi
+	movq	%rdx, %rsi
+	CALL_NOSPEC rax
+	movq	%rbp, %rsp
+	popq	%rbp
+	RET
+SYM_FUNC_END(klet_call_guest)
 
 /* void klet_switch(void **save_sp, void *new_sp) */
 SYM_FUNC_START(klet_switch)
@@ -35,6 +56,57 @@ SYM_FUNC_START(klet_switch)
 	popq	%rbp
 	RET
 SYM_FUNC_END(klet_switch)
+
+// RDI=event_sp, RSI=entry, RDX=descriptor, RCX=reason.
+// The old Linux call chain is abandoned; pt_regs remains at the stack top.
+SYM_FUNC_START(klet_enter_user_loop_direct)
+	movq %rdi, %rsp
+	leaq .Lklet_loop_returned(%rip), %r9
+	pushq %r9
+	movq %rsi, %rax
+	movq %rdx, %rdi
+	movq %rcx, %rsi
+	JMP_NOSPEC rax
+.Lklet_loop_returned:
+	ud2
+SYM_FUNC_END(klet_enter_user_loop_direct)
+
+// RDI=Linux stack base, RSI=current carrier.
+SYM_FUNC_START(klet_return_on_linux_stack)
+	movq %rdi, %rsp
+	andq $-16, %rsp
+	movq %rsi, %rdi
+	call klet_complete_user_return
+	ud2
+SYM_FUNC_END(klet_return_on_linux_stack)
+
+// Saves a legacy or root guest continuation before abandoning the Linux chain.
+// This call can return later when that task-owned continuation is resumed.
+// RDI=save_sp, RSI=Linux stack base, RDX=current carrier.
+SYM_FUNC_START(klet_save_and_return)
+	pushq %rbp
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	movq %rsp, (%rdi)
+	movq %rsi, %rdi
+	movq %rdx, %rsi
+	jmp klet_return_on_linux_stack
+SYM_FUNC_END(klet_save_and_return)
+
+// Resumes a saved continuation without retaining the abandoned callback frame.
+SYM_FUNC_START(klet_resume_saved_stack)
+	movq	%rdi, %rsp
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbx
+	popq	%rbp
+	RET
+SYM_FUNC_END(klet_resume_saved_stack)
 
 /*
  * The first thing a fresh coroutine executes. klet_carrier_new() plants this

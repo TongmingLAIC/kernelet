@@ -71,8 +71,14 @@ static void klet_sched_in(struct preempt_notifier *pn, int cpu)
 {
 	struct klet_carrier *c =
 		container_of(pn, struct klet_carrier, pnotifier);
+	unsigned long flags;
 
 	(void)cpu;
+	// Linux has released the rq lock and may have enabled hard IRQs here.
+	// Preemption stays disabled; mask IRQs for the partial mapping window.
+	local_irq_save(flags);
+	klet_local_map(c);
+	local_irq_restore(flags);
 
 	if (c->off_cpu_ns) {
 		u64 now = ktime_get_mono_fast_ns();
@@ -80,7 +86,7 @@ static void klet_sched_in(struct preempt_notifier *pn, int cpu)
 		if (now > c->off_cpu_ns) {
 			u64 stolen = now - c->off_cpu_ns;
 
-			c->vrec.stolen_ns += stolen;
+			c->vrec->stolen_ns += stolen;
 			atomic_add((int)(stolen / NSEC_PER_MSEC),
 				   &c->inst->n.stolen_ms);
 		}
@@ -101,6 +107,9 @@ static void klet_sched_out(struct preempt_notifier *pn,
 	/* Not running kernelet code: a service, user mode, or already dead. */
 	if (READ_ONCE(c->state) != KLET_RUNNING || READ_ONCE(c->depth) != 0)
 		return;
+	if (READ_ONCE(current->__state) == TASK_RUNNING && klet_guards(c) > 0)
+		atomic_inc(&c->inst->n.host_guard_preempts);
+
 	/*
 	 * Was Linux's count really the kernelet's at this instant? The guard count
 	 * alone would over-count: the kernelet drops the mirror a couple of
@@ -143,6 +152,7 @@ static void klet_sched_out_common(struct preempt_notifier *pn)
 static void klet_sched_out_hook(struct preempt_notifier *pn,
 				struct task_struct *next)
 {
+	klet_local_unmap(container_of(pn, struct klet_carrier, pnotifier));
 	klet_sched_out(pn, next);
 	klet_sched_out_common(pn);
 }
@@ -169,19 +179,36 @@ void klet_sched_exit(void)
 
 void klet_sched_attach(struct klet_carrier *c)
 {
+	unsigned long flags;
+
 	if (!klet_notifiers_up || c->pnotifier_on)
 		return;
+	preempt_disable();
+	local_irq_save(flags);
 	preempt_notifier_init(&c->pnotifier, &klet_preempt_ops);
 	preempt_notifier_register(&c->pnotifier);
 	c->pnotifier_on = true;
+	klet_local_map(c);
+	// Registration does not invoke `sched_in` for the CPU already running us.
+	// Arm it once here; subsequent arrivals are covered by the notifier.
+	klet_watch_arm(c);
+	local_irq_restore(flags);
+	preempt_enable();
 }
 
 void klet_sched_detach(struct klet_carrier *c)
 {
+	unsigned long flags;
+
 	if (!c->pnotifier_on)
 		return;
+	preempt_disable();
+	local_irq_save(flags);
 	c->pnotifier_on = false;
 	preempt_notifier_unregister(&c->pnotifier);
+	klet_local_unmap(c);
+	local_irq_restore(flags);
+	preempt_enable();
 }
 
 #else /* !CONFIG_PREEMPT_NOTIFIERS */

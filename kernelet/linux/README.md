@@ -4,16 +4,15 @@ The guest uses `config.fragment` and the carrier hooks in `patches/`.
 
 ## The configuration
 
-`config.fragment` is what Kernelet needs of Linux v6.12 beyond
-`tinyconfig`. `make config` (run by `make linux` once) starts from
-`tinyconfig`, merges the fragment with the tree's own `merge_config.sh`, and
-lets `olddefconfig` settle the rest. Editing the fragment makes the next
-`make linux` reconfigure and rebuild.
+`config.fragment` is what Kernelet needs of Linux v6.12 beyond `tinyconfig`. `make
+config` (run by `make linux` once) starts from `tinyconfig`, merges the fragment with
+the tree's own `merge_config.sh`, and lets `olddefconfig` settle the rest. Editing the
+fragment makes the next `make linux` reconfigure and rebuild.
 
-What it turns on, by section (and one thing it keeps off: vsyscall
-emulation, `X86_VSYSCALL_EMULATION`, through which a tenant could have Linux
-run `gettimeofday`, `time` or `getcpu` for it without passing the syscall hook; the
-endovisor refuses to load on a kernel built with it):
+What it turns on, by section (and one thing it keeps off: vsyscall emulation,
+`X86_VSYSCALL_EMULATION`, through which a tenant could have Linux run `gettimeofday`,
+`time` or `getcpu` for it without passing the syscall hook; the endovisor refuses to
+load on a kernel built with it):
 
 - the basics of a bootable 64-bit guest with a serial console, an initramfs,
   modules, `/proc`, `/sys`, `devtmpfs`, and the system calls the runtimes use;
@@ -29,41 +28,40 @@ endovisor refuses to load on a kernel built with it):
 - `DEBUG_ATOMIC_SLEEP`, so that every memory test would see a service that
   slept under a raised preemption count;
 - `BUG`, which `tinyconfig` turns off: without it every `WARN_ON()` in Linux
-  is silent, and the tests' check that a log has no `WARNING:` would prove
-  nothing; and `DEBUG_BUGVERBOSE`, so that a warning names its file and line;
+  is silent, and the tests' check that a log has no `WARNING:` would prove   nothing;
+and `DEBUG_BUGVERBOSE`, so that a warning names its file and line;
 - swap on virtio, `LRU_GEN`, compaction and transparent huge pages, so that
   `make -C poc mem-pressure` drives the reclaim paths a distribution kernel has.
 
 The book explains the hooks and this configuration in chapter 7.
 
-`runkl.config.fragment` is the self-contained host configuration for Docker,
-Podman and containerd. Its marked base section must stay identical to
-`config.fragment`; `make check-linux-config` verifies this. The remaining
-section adds container-manager features and the disk and network drivers for
-the manager VM. Pass this file directly as `FRAGMENT` when building its kernel.
+`runkl.config.fragment` is the self-contained host configuration for Docker, Podman and
+containerd. Its marked base section must stay identical to `config.fragment`; `make
+check-linux-config` verifies this. The remaining section adds container-manager features
+and the disk and network drivers for the manager VM. Pass this file directly as
+`FRAGMENT` when building its kernel.
 
 ## Development-image cache
 
-The development image stores the Linux source archive under
-`/opt/kernelet/linux` and a prepared runkl build under
-`/opt/kernelet/linux/runkl-build`. A clean `make linux` restores the prepared
-build when the requested fragment, Linux version, patches and compiler/linker
-identities match its manifest. The cache includes `.config`, `bzImage`,
-`Module.symvers`, generated headers and build tools, so `make module` can
-compile a changed endovisor without rebuilding Linux. Restoration copies the
-tree into the workspace; the shared cache is never used as a writable build
-directory. With ordinary `make linux`, existing workspace trees always go
-through Kbuild to account for local source edits. The manager workflow instead
-reuses unchanged builds based on the maintained fragments, patches and build
-inputs; it does not scan the unpacked Linux sources. After editing those sources
-directly, use `make create-manager RUNKL_REBUILD_KERNEL=1`. See
-[the manager build fixtures](../runkl/tests/manager/README.md).
+The development image stores the Linux source archive under `/opt/kernelet/linux` and a
+prepared runkl build under `/opt/kernelet/linux/runkl-build`. A clean `make linux`
+restores the prepared build when the requested fragment, Linux version, patches and
+compiler/linker identities match its manifest. The cache includes `.config`, `bzImage`,
+`Module.symvers`, generated headers and build tools, so `make module` can compile a
+changed endovisor without rebuilding Linux. Restoration copies the tree into the
+workspace; the shared cache is never used as a writable build directory. With ordinary
+`make linux`, existing workspace trees always go through Kbuild to account for local
+source edits. The manager workflow instead reuses unchanged builds based on the
+maintained fragments, patches and build inputs; it does not scan the unpacked Linux
+sources. After editing those sources directly, use `make create-manager
+RUNKL_REBUILD_KERNEL=1`. See [the manager build
+fixtures](../runkl/tests/manager/README.md).
 
 A miss builds normally, unpacking the local source archive before considering
 `LINUX_MIRROR`. Set `LINUX_CACHE` or `LINUX_SOURCE_CACHE` to choose other cache
-locations. The Dockerfile runs `make cache-linux` to build and publish a new
-cache; publishing refuses to overwrite an existing cache. Clearing `.build`
-does not remove the development image's caches.
+locations. The Dockerfile runs `make cache-linux` to build and publish a new cache;
+publishing refuses to overwrite an existing cache. Clearing `.build` does not remove the
+development image's caches.
 
 ## Files
 
@@ -72,3 +70,25 @@ does not remove the development image's caches.
 | `config.fragment` | the configuration fragment |
 | `runkl.config.fragment` | self-contained host configuration for runkl’s container managers |
 | `patches/` | the carrier hooks, `0001-carrier-hooks.patch` (chapter 7) |
+
+## Replaying a changed patch series
+
+`apply-patches.py` checks the complete series on copies of the affected Linux source
+files before updating the build tree. The `.carrier-hooks-patch` stamp stores the
+applied patch contents so a later build can reverse the old series in reverse order and
+apply the new one, including overlapping patches. An empty stamp from an older cache is
+migrated by detecting an applied prefix.
+
+An unchanged series preserves manual Linux source edits. A changed series preserves
+edits outside its hunks; a conflicting edit stops the replay before any real source file
+changes. Replacement data and history are prepared before publication, with original
+inodes retained until the history is published. Handled publication failures roll back
+replacements, creations and deletions; if rollback itself fails, the error identifies
+retained backups for recovery. Patch removal is detected through the patch directory
+prerequisite. Target parent directories are held open without following symlinks, so
+renaming an ancestor cannot redirect publication into another directory. Patch headers
+must use `a/` and `b/` prefixes (or `/dev/null`); unsupported prefixes are rejected.
+Stop editors and other writers while changing a series: detected concurrent edits are
+preserved or reported with recovery backups, but this is not a filesystem transaction
+against uncoordinated writers or power loss. `make test-linux-patches` exercises replay, cache migration, source
+conflicts, file creation/removal and injected source/history publication failures.

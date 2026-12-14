@@ -1,90 +1,51 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The preemption word and the virtual interrupt flag of the current virtual CPU.
+//! Guest preemption depth and virtual interrupt state.
 //!
-//! Real OSTD keeps the preemption word in one 32-bit CPU-local integer:
-//!
-//! * bits 0 to 30 are `guard_count`, the number of guards the current CPU holds;
-//! * bit 31 is `!need_preempt`.
-//!
-//! so that the task on a CPU should be preempted exactly when the integer is
-//! zero. vOSTD keeps the same word, with the same layout, in the **vCPU record**
-//! rather than in CPU-local storage, for two reasons:
-//!
-//! 1. the endovisor reads it; and
-//! 2. every update must be a single read-modify-write instruction, because a
-//!    virtual interrupt may arrive between a load and a store and the handler
-//!    touches the same word. That is exactly why real OSTD uses `add %gs:…`.
-//!
-//! # A guard and the interrupt flag
-//!
-//! On bare metal a preemption guard does not stop the processor taking an
-//! interrupt; it only forbids the task switch. The record keeps the two apart
-//! as well: the guard count above, and `irq_off`, the virtual interrupt flag,
-//! inverted. But the endovisor redirects into the upcall only outside a
-//! critical section, with no guard held *and* `irq_off` clear, because it
-//! cannot tell whether the upcall will want to switch tasks. An interrupt that
-//! arrives under a guard stays pending, and the drop of the last guard
-//! delivers it (`dec_guard_count`), so a kernelet holding a spin lock gets its
-//! ticks late, never not at all.
-//!
-//! # The mirror
-//!
-//! What the host must defer an involuntary preemption for is *either* of those:
-//! the kernelet is in a critical section when it holds a guard **or** has its
-//! interrupts masked. So the host's own per-processor preemption count is raised
-//! by exactly one on the transition out of "not critical" and lowered on the
-//! transition back — never more, whatever the nesting, because the host's count
-//! has only eight bits for it and 256 nested guards would spill into its
-//! soft-interrupt field.
-//!
-//! The order of the two updates is what keeps it race-free against an upcall:
-//! going in, the record is made critical *before* the host's count is raised, so
-//! the endovisor never sees a non-critical kernelet whose count is already up;
-//! coming out, the host's count is lowered *before* the record is made
-//! non-critical, for the same reason in reverse.
+//! Interrupt return may schedule guest kernel tasks only at zero guard depth.
+//! Interrupts may run under a preemption guard without switching tasks.
+//! Linux may preempt the carrier without changing its vCPU.
+//! A guard records atomic-mode ownership; it does not mask interrupts or raise
+//! Linux's preemption count. GS-relative RMW instructions select the running
+//! vCPU and update its depth without an intermediate pointer.
 
 use core::arch::asm;
 
 use crate::vcpu;
 
-const NEED_PREEMPT_MASK: u32 = 1 << 31;
-const GUARD_COUNT_MASK: u32 = (1 << 31) - 1;
-
-/// The initial value: no guards, no preemption wanted.
-pub(crate) const PREEMPT_INFO_INIT: u32 = NEED_PREEMPT_MASK;
-
-#[inline(always)]
-fn word() -> *mut u32 {
-    vcpu::vrec().preempt_info.get()
-}
-
-#[inline(always)]
-fn irq_word() -> *mut u32 {
-    vcpu::vrec().irq_off.get()
-}
+// Bit 0 is !need_preempt; bits 1..30 count completed guard acquisitions.
+// Bit 31 is a nonzero overflow reserve until a rejected increment rolls back.
+const NEED_PREEMPT_MASK: u32 = 1;
+const GUARD_UNIT: u32 = 2;
+#[cfg(feature = "cpu-local-test")]
+const MAX_GUARD_COUNT: u32 = (1 << 30) - 1;
 
 #[inline(always)]
 fn load() -> u32 {
-    if !vcpu::is_up() {
-        return PREEMPT_INFO_INIT;
+    let value: u32;
+    // SAFETY: The GS alias selects this carrier's initialized vCPU record.
+    unsafe {
+        asm!(
+            "mov {value:e}, gs:[{offset} + {gs_window}]",
+            value = out(reg) value,
+            offset = const core::mem::offset_of!(crate::abi::VcpuRec, preempt_info),
+            gs_window = const crate::abi::LOCAL_GS_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
     }
-    // SAFETY: the word belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(word()) }
+    value
 }
 
 macro_rules! one_instruction_rmw {
     ($name:ident, $op:literal) => {
         #[inline(always)]
         fn $name(value: u32) {
-            if !vcpu::is_up() {
-                return;
-            }
             // SAFETY: one aligned read-modify-write of this vCPU's own word.
             unsafe {
                 asm!(
-                    concat!($op, " dword ptr [{p}], {v:e}"),
-                    p = in(reg) word(),
+                    concat!($op, " dword ptr gs:[{offset} + {gs_window}], {v:e}"),
+                    offset = const core::mem::offset_of!(crate::abi::VcpuRec, preempt_info),
+                    gs_window = const crate::abi::LOCAL_GS_OFFSET,
                     v = in(reg) value,
                     options(nostack),
                 );
@@ -93,37 +54,41 @@ macro_rules! one_instruction_rmw {
     };
 }
 
-one_instruction_rmw!(add_assign, "add");
 one_instruction_rmw!(sub_assign, "sub");
 one_instruction_rmw!(bitand_assign, "and");
 one_instruction_rmw!(bitor_assign, "or");
 
-/// Whether this vCPU's interrupts are masked.
+/// Returns whether this vCPU's interrupts are masked.
 #[inline(always)]
 pub(crate) fn irq_is_off() -> bool {
-    if !vcpu::is_up() {
-        return false;
+    let value: u32;
+    // SAFETY: The GS alias selects this carrier's initialized record.
+    unsafe {
+        asm!(
+            "mov {value:e}, gs:[{offset} + {gs_window}]",
+            value = out(reg) value,
+            offset = const core::mem::offset_of!(crate::abi::VcpuRec, irq_off),
+            gs_window = const crate::abi::LOCAL_GS_OFFSET,
+            options(nostack, readonly, preserves_flags),
+        );
     }
-    // SAFETY: the field belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(irq_word()) != 0 }
+    value != 0
 }
 
-/// Sets or clears the virtual interrupt flag. A plain aligned store: the only
-/// other writer is the endovisor, and it only writes a 1 when the flag is 0.
+/// Sets or clears the virtual interrupt flag.
+// A plain aligned store suffices: the host only writes 1 while the flag is 0.
 #[inline(always)]
 pub(crate) fn set_irq_off(off: bool) {
-    if !vcpu::is_up() {
-        return;
+    // SAFETY: only the running carrier and its host interrupt write this flag.
+    unsafe {
+        asm!(
+            "mov dword ptr gs:[{offset} + {gs_window}], {value:e}",
+            offset = const core::mem::offset_of!(crate::abi::VcpuRec, irq_off),
+            gs_window = const crate::abi::LOCAL_GS_OFFSET,
+            value = in(reg) u32::from(off),
+            options(nostack, preserves_flags),
+        );
     }
-    // SAFETY: as above.
-    unsafe { core::ptr::write_volatile(irq_word(), if off { 1 } else { 0 }) }
-}
-
-/// The kernelet is in a critical section: it holds a guard, or its interrupts
-/// are masked, or both.
-#[inline(always)]
-pub(crate) fn in_critical_section() -> bool {
-    get_guard_count() != 0 || irq_is_off()
 }
 
 /// Returns whether the current task _should_ be preempted or not.
@@ -144,75 +109,122 @@ pub(crate) fn clear_need_preempt() {
 }
 
 pub(crate) fn get_guard_count() -> u32 {
-    load() & GUARD_COUNT_MASK
+    load() >> 1
 }
 
 /// Takes a preemption guard.
 #[inline(always)]
 pub(crate) fn inc_guard_count() {
-    let was_critical = in_critical_section();
-    add_assign(1);
-    if !was_critical {
-        vcpu::host_preempt_inc();
-    }
+    increment_guard_count::<true>();
 }
 
-/// Pending IRQ delivery at the end of a pin. Slot lookup also serves the
-/// dispatcher, so releasing an internal lookup pin must not re-enter it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum IrqDelivery {
-    Deliver,
-    Defer,
-}
-
-/// Drops a preemption guard.
 #[inline(always)]
-pub(crate) fn dec_guard_count(delivery: IrqDelivery) {
+fn increment_guard_count<const PANIC_ON_OVERFLOW: bool>() -> bool {
+    // SAFETY: adding two preserves the request bit. Every successful guard
+    // has a count below bit 31. An increment at the limit sets that bit, so
+    // handlers still see a nonzero depth until the cold path rolls it back.
+    // A nested constructor also sees the sign bit and rejects its increment;
+    // it cannot return a guard or run arbitrary caller code in the reserve.
+    unsafe {
+        asm!(
+            "add dword ptr gs:[{offset} + {gs_window}], 2",
+            "js {overflow}",
+            offset = const core::mem::offset_of!(crate::abi::VcpuRec, preempt_info),
+            gs_window = const crate::abi::LOCAL_GS_OFFSET,
+            overflow = label {
+                return guard_count_overflow::<PANIC_ON_OVERFLOW>();
+            },
+            options(nostack),
+        );
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn guard_count_overflow<const PANIC_ON_OVERFLOW: bool>() -> bool {
+    #[cfg(feature = "cpu-local-test")]
+    if !PANIC_ON_OVERFLOW {
+        let depth = get_guard_count();
+        assert!(
+            depth > MAX_GUARD_COUNT,
+            "overflow exposed an unguarded state"
+        );
+        if depth == MAX_GUARD_COUNT + 1 {
+            // Model a nested constructor before the outer rejection rolls back.
+            // It must also reject, leaving the outer transient depth intact.
+            assert!(!increment_guard_count::<false>());
+            assert_eq!(get_guard_count(), depth);
+        }
+    }
+    // Undo only this failed acquisition, preserving both existing guards and
+    // any request set by an intervening handler. Do this before calling panic
+    // so a caught panic cannot leave a fictitious guard in the count.
+    sub_assign(GUARD_UNIT);
+    set_need_preempt();
+    if PANIC_ON_OVERFLOW {
+        panic!("guest preemption guard depth overflow");
+    }
+    false
+}
+
+/// Drops a guest preemption guard without dispatching interrupt handlers.
+#[inline(always)]
+pub(crate) fn dec_guard_count() {
     debug_assert!(get_guard_count() > 0);
-    let leaving = get_guard_count() == 1 && !irq_is_off();
-
-    let host_wants_cpu = if leaving {
-        vcpu::host_preempt_dec_and_test()
-    } else {
-        false
-    };
-    sub_assign(1);
-
-    if host_wants_cpu {
-        vcpu::host_yield();
-    }
-    if leaving && delivery == IrqDelivery::Deliver {
-        vcpu::deliver_if_pending();
-    }
+    sub_assign(GUARD_UNIT);
 }
 
 /// Masks this vCPU's interrupts. Called only when they were unmasked.
 #[inline(always)]
 pub(crate) fn irq_mask() {
-    let was_critical = in_critical_section();
     set_irq_off(true);
-    if !was_critical {
-        vcpu::host_preempt_inc();
-    }
 }
 
-/// Unmasks this vCPU's interrupts. A remaining preemption guard defers
-/// delivery until the final guard is released.
+/// Unmasks virtual interrupts and synchronously drains pending events.
+/// A later asynchronous interrupt return may schedule at zero guard depth.
 #[inline(always)]
 pub(crate) fn irq_unmask() {
-    let leaving = get_guard_count() == 0;
-
-    let host_wants_cpu = if leaving {
-        vcpu::host_preempt_dec_and_test()
-    } else {
-        false
-    };
     set_irq_off(false);
+    vcpu::deliver_if_pending();
+}
 
-    if host_wants_cpu {
-        vcpu::host_yield();
+/// Exercises both request-bit states without manufacturing billions of guards.
+#[cfg(feature = "cpu-local-test")]
+pub(crate) fn test_depth_limits() {
+    assert_eq!(get_guard_count(), 0);
+    let _irq = crate::irq::disable_local();
+    let original = load();
+    for request_bit in [0, NEED_PREEMPT_MASK] {
+        // SAFETY: no real preemption guards exist, local handlers are masked,
+        // and the original state is restored before the test returns.
+        unsafe { set_test_depth(request_bit | ((MAX_GUARD_COUNT - 1) * GUARD_UNIT)) };
+        assert!(increment_guard_count::<false>());
+        assert_eq!(get_guard_count(), MAX_GUARD_COUNT);
+        assert!(!increment_guard_count::<false>());
+        assert_eq!(get_guard_count(), MAX_GUARD_COUNT);
+        assert!(need_preempt());
     }
-    if leaving {
-        vcpu::deliver_if_pending();
+    // SAFETY: restore the state whose ownership the test temporarily borrowed.
+    unsafe { set_test_depth(original) };
+}
+
+/// Overwrites guard state for the isolated depth-limit test.
+///
+/// # Safety
+///
+/// The caller must exclude virtual interrupts, have no live preemption guards,
+/// and restore the original state before ordinary execution resumes.
+#[cfg(feature = "cpu-local-test")]
+unsafe fn set_test_depth(value: u32) {
+    // SAFETY: the test caller excludes handlers and owns all counter state.
+    unsafe {
+        asm!(
+            "mov dword ptr gs:[{offset} + {gs_window}], {value:e}",
+            offset = const core::mem::offset_of!(crate::abi::VcpuRec, preempt_info),
+            gs_window = const crate::abi::LOCAL_GS_OFFSET,
+            value = in(reg) value,
+            options(nostack, preserves_flags),
+        );
     }
 }

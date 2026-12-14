@@ -2,11 +2,8 @@
 
 //! The architecture half of interrupt control.
 //!
-//! On bare metal these are `cli`, `sti` and a test of RFLAGS.IF. Here they are the
-//! vCPU record's `irq_off` flag, which is what makes the endovisor leave a virtual
-//! interrupt pending instead of delivering it, and which — mirrored into the host's
-//! own preemption count — also stops the host preempting the carrier in the middle
-//! of a critical section.
+//! These operations change the current vCPU record's IRQ flag through GS.
+//! They do not disable Linux hardware interrupts or host preemption.
 
 use crate::task::preempt::cpu_local;
 

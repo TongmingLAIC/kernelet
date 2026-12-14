@@ -18,4 +18,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y clang-format-18
       - run: make -C kernelet check-format CLANG_FORMAT=clang-format-18
+      - name: Prepare the pinned vDSO for aster-core lint
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: asterinas/linux_vdso
+          ref: 8af571775a3d3a1df3e84fc9709b9d6b160c771a
+          path: kernelet/.build/clippy-vdso
+          persist-credentials: false
       - run: make -C kernelet clippy
+        env:
+          VDSO_LIBRARY_DIR: ${{ github.workspace }}/kernelet/.build/clippy-vdso

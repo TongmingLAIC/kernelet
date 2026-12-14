@@ -380,12 +380,7 @@ fn clone_child_task(
     clone_sysvsem(clone_flags)?;
 
     // Clone VMAR
-    let child_vmar = thread_local
-        .vmar()
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .clone_handle();
+    let child_vmar = thread_local.vmar().as_ref().unwrap().clone_handle();
 
     // Clone file table
     let child_file_table = clone_files(&thread_local.borrow_file_table(), clone_flags);
@@ -501,7 +496,7 @@ fn clone_child_process(
     let clone_flags = clone_args.flags;
 
     // Clone the virtual memory space
-    let child_vmar = clone_vmar(thread_local.vmar().borrow().as_ref().unwrap(), clone_flags);
+    let child_vmar = clone_vmar(thread_local.vmar().as_ref().unwrap(), clone_flags);
 
     // Clone the user context
     #[cfg_attr(target_arch = "x86_64", expect(unused_mut))]

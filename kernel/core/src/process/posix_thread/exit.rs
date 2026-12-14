@@ -114,7 +114,7 @@ fn exit_internal(
     drop_after!(posix_thread.ns_proxy().lock().take());
 
     // Drop fields in `ThreadLocal`.
-    drop_after!(thread_local.vmar().borrow_mut().take());
+    drop_after!(thread_local.take_vmar());
     drop_after!(thread_local.remove_file_table());
     drop_after!(thread_local.remove_fs());
     drop_after!(thread_local.remove_ns_proxy());

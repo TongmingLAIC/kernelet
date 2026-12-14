@@ -553,7 +553,123 @@ pub struct CursorMut<'a> {
     core: Core<'a>,
 }
 
+/// Owns every cloned frame until the host has installed its mapping.
+struct CopyBatch {
+    maps: [abi::VmUpdate; abi::VM_UPDATE_BATCH_MAX],
+    protects: [abi::VmUpdate; abi::VM_UPDATE_BATCH_MAX],
+    frames: [Option<UFrame>; abi::VM_UPDATE_BATCH_MAX],
+    num_maps: usize,
+    num_protects: usize,
+}
+
+impl CopyBatch {
+    fn new() -> Self {
+        Self {
+            maps: [abi::VmUpdate::default(); abi::VM_UPDATE_BATCH_MAX],
+            protects: [abi::VmUpdate::default(); abi::VM_UPDATE_BATCH_MAX],
+            frames: [const { None }; abi::VM_UPDATE_BATCH_MAX],
+            num_maps: 0,
+            num_protects: 0,
+        }
+    }
+
+    fn submit(&mut self, src: &VmSpace, dst: &VmSpace) {
+        let protected = src
+            .backend()
+            .update_batch(&self.protects[..self.num_protects], abi::VM_BATCH_PROTECT);
+        assert_eq!(protected, self.num_protects, "partial protection batch");
+        let mapped = dst
+            .backend()
+            .update_batch(&self.maps[..self.num_maps], abi::VM_BATCH_MAP);
+        for frame in &mut self.frames[..mapped] {
+            // Transfer exactly the completed prefix even if a later map failed.
+            let _ = frame.take().unwrap().into_raw();
+        }
+        assert_eq!(mapped, self.num_maps, "partial mapping batch");
+        self.num_maps = 0;
+        self.num_protects = 0;
+    }
+}
+
 impl<'a> CursorMut<'a> {
+    /// Copies mapped frames from another space while applying `op` to both
+    /// source and destination permissions. Holes remain holes. Both cursors
+    /// advance by `len`; each destination slot must be empty, and the spaces
+    /// must differ. All updates complete before return, without a TLB flush.
+    /// The caller must flush source permission restrictions before publishing
+    /// the destination to tasks that may access its frames.
+    pub fn copy_from(
+        &mut self,
+        src: &mut CursorMut<'_>,
+        len: usize,
+        mut op: impl FnMut(&mut PageFlags, &mut CachePolicy),
+    ) -> usize {
+        use super::HasPaddr;
+
+        assert!(!core::ptr::eq(src.core.space, self.core.space));
+        assert!(len.is_multiple_of(PAGE_SIZE));
+        let src_start = src.core.va;
+        let dst_start = self.core.va;
+        assert!(len <= src.core.range.end - src_start);
+        assert!(len <= self.core.range.end - dst_start);
+        let src_end = src_start + len;
+        let mut batch = CopyBatch::new();
+        let mut copied = 0;
+
+        while let Some(va) = src.core.find_next(src_end - src.core.va) {
+            let (_, Some(VmQueriedItem::MappedRam { frame, prop: old })) =
+                src.core.query().unwrap()
+            else {
+                unreachable!("mapped slot disappeared under the cursor lock");
+            };
+            let frame = (*frame).clone();
+            let mut new = old;
+            op(&mut new.flags, &mut new.cache);
+            let dst_va = dst_start + (va - src_start);
+            assert!(self.core.slot(dst_va).is_none(), "copy over a mapped slot");
+
+            // Unreadable pages live in the withheld set rather than Linux's
+            // page table. Keep their ownership transitions on the existing path.
+            if !old.flags.contains(PageFlags::R) || !new.flags.contains(PageFlags::R) {
+                batch.submit(src.core.space, self.core.space);
+                src.protect_next(PAGE_SIZE, |flags, cache| {
+                    *flags = new.flags;
+                    *cache = new.cache;
+                });
+                self.core.va = dst_va;
+                self.map(frame, new);
+                copied += 1;
+                continue;
+            }
+
+            let prot = prot_bits(&new);
+            if rwx(old.flags) != rwx(new.flags) {
+                batch.protects[batch.num_protects] = abi::VmUpdate {
+                    va: va as u64,
+                    prot,
+                    ..Default::default()
+                };
+                batch.num_protects += 1;
+            }
+            batch.maps[batch.num_maps] = abi::VmUpdate {
+                va: dst_va as u64,
+                paddr: frame.paddr() as u64,
+                prot,
+                reserved: 0,
+            };
+            batch.frames[batch.num_maps] = Some(frame);
+            batch.num_maps += 1;
+            src.core.va = va + PAGE_SIZE;
+            copied += 1;
+            if batch.num_maps == abi::VM_UPDATE_BATCH_MAX {
+                batch.submit(src.core.space, self.core.space);
+            }
+        }
+        batch.submit(src.core.space, self.core.space);
+        self.core.va = dst_start + len;
+        copied
+    }
+
     /// Queries the mapping at the current virtual address.
     pub fn query(&mut self) -> Result<(Range<Vaddr>, Option<VmQueriedItem<'_>>)> {
         self.core.query()
@@ -812,10 +928,9 @@ pub(crate) mod retire {
     /// context, no guard, no spin lock, interrupts on, not in an upcall.
     fn safe() -> bool {
         crate::vcpu::is_up()
-            && !crate::vcpu::in_upcall()
+            && !crate::vcpu::in_synchronous_virq_delivery()
             && crate::task::preempt::cpu_local::get_guard_count() == 0
             && !crate::task::preempt::cpu_local::irq_is_off()
-            && crate::sync::r2::held() == 0
     }
 
     /// Drains the list if this is a point where sleeping is allowed, and no

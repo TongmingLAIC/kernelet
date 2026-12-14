@@ -6,7 +6,17 @@ import sys
 from pathlib import Path
 
 
-ENTRY_PREFIX = struct.Struct('<QQQQ')  # ABI version and three callbacks
+# Mirrors the naturally aligned scalar fields of klet_entry_table.
+ENTRY_LAYOUT = (
+    ('abi_version', 'Q'), ('kernelet_entry', 'Q'), ('vcpu_entry', 'Q'),
+    ('virq_entry', 'Q'), ('max_vcpus', 'I'), ('boot_requirements', 'I'),
+    ('cpu_local_start', 'Q'), ('cpu_local_end', 'Q'), ('reclaim_entry', 'Q'),
+)
+ENTRY_OFFSETS = {
+    name: struct.calcsize('<' + ''.join(kind for _, kind in ENTRY_LAYOUT[:index]))
+    for index, (name, _) in enumerate(ENTRY_LAYOUT)
+}
+ENTRY_SIZE = struct.calcsize('<' + ''.join(kind for _, kind in ENTRY_LAYOUT))
 ENTRY_METADATA = struct.Struct('<II')
 KLET_BOOT_STABLE_TSC = 1 << 0
 KLET_BOOT_FOUR_LEVEL_PT = 1 << 1
@@ -54,15 +64,15 @@ def check(path):
             if lo <= va and size <= limit - va and (writable is None or bool(perm & 2) == writable):
                 return off + va - lo
         raise ValueError(f'address range {va:#x}+{size:#x} is not in an allowed load segment')
-    # Entry is an object, not the initial instruction pointer: ABI + three callbacks and the CPU limit.
-    entry_offset = segment(entry, ENTRY_PREFIX.size + ENTRY_METADATA.size, writable=True, file_backed=True)
+    # Entry is an ABI table, not the initial instruction pointer.
+    entry_offset = segment(entry, ENTRY_SIZE, writable=True, file_backed=True)
     abi_header = Path(__file__).resolve().parents[1] / 'endovisor/kernelet.h'
     abi_version = re.search(r'^#define\s+KLET_ABI_VERSION\s+([0-9]+)ULL\s*$', abi_header.read_text(), re.MULTILINE)
     if abi_version is None:
         raise ValueError('cannot read KLET_ABI_VERSION from kernelet.h')
     if struct.unpack_from('<Q', data, entry_offset)[0] != int(abi_version[1]):
         raise ValueError('entry table ABI version differs from the endovisor')
-    max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_PREFIX.size)
+    max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_OFFSETS['max_vcpus'])
     if requirements & ~SUPPORTED_BOOT_REQUIREMENTS:
         raise ValueError('unsupported boot requirements')
     if not max_vcpus:
@@ -101,16 +111,22 @@ def check(path):
         segment(addend)
         if target % 8 or target in seen:
             raise ValueError('unaligned or duplicate relocation target')
-        if target in (entry, entry + ENTRY_PREFIX.size):
+        if target in (entry, entry + ENTRY_OFFSETS['max_vcpus']):
             raise ValueError('relocation overwrites entry table metadata')
         seen.add(target)
         relocations[target] = addend
     if tags.get(0x6ffffff9, count) != count:
         raise ValueError('RELACOUNT differs from the relocation table size')
-    for delta in (8, 16, 24):
-        target = relocations.get(entry + delta)
+    for callback in ('kernelet_entry', 'vcpu_entry', 'virq_entry', 'reclaim_entry'):
+        target = relocations.get(entry + ENTRY_OFFSETS[callback])
         if target is None or not loads[0][0] <= target < loads[0][1]:
             raise ValueError('entry callback is not relocated into executable code')
+    local_start = relocations.get(entry + ENTRY_OFFSETS['cpu_local_start'])
+    local_end = relocations.get(entry + ENTRY_OFFSETS['cpu_local_end'])
+    if (local_start is None or local_end is None or local_end < local_start
+            or local_start % 4096 or local_end - local_start > 1024 * 1024):
+        raise ValueError('invalid CPU-local template bounds')
+    segment(local_start, local_end - local_start + 1, writable=True)
     print(f'image: {path}: ET_DYN, {len(loads)} load segments, {count} RELATIVE relocations, {len(data)} file bytes, {loads[-1][1]} bytes virtual span')
 
 

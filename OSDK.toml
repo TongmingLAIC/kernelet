@@ -95,3 +95,14 @@ supported_archs = ["aarch64"]
 boot.method = "vmm-direct"
 build.strip_elf = false
 qemu.args = "$(./tools/qemu_args.sh aarch64)"
+
+# Same CPU model and enclosing VM size as the synchronization experiment's Linux host.
+[scheme."sync-bench"]
+boot.method = "vmm-direct"
+grub.boot_protocol = "multiboot"
+qemu.args = "-cpu host,+invtsc,-amx-tile,-amx-int8,-amx-bf16 -smp 2 -m 2G -display none -serial stdio -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04"
+
+[scheme."responsiveness-bench"]
+boot.method = "vmm-direct"
+grub.boot_protocol = "multiboot"
+qemu.args = "-cpu host,+invtsc,-amx-tile,-amx-int8,-amx-bf16 -smp 1 -m 2G -display none -serial stdio -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04"
