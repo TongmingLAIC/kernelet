@@ -673,6 +673,9 @@ yield:
 # Everything the log must contain, and everything it must not.
 CHECK_BAD := 'BUG:' 'Oops' 'WARNING:' 'Call Trace' 'switching to a task already running'
 
+# Allow less than four 250 ms reporting periods between observations.
+YIELD_MAX_GAP_MS := 1000
+
 check-yield-log:
 	@rc=0; \
 	sum=$$(grep -o 'yield: checksum 0x[0-9a-f]*' $(SERIAL) | head -1 | sed 's/.*0x//'); \
@@ -680,8 +683,27 @@ check-yield-log:
 	if [ -n "$$sum" ] && [ "$$sum" = "$$ref" ]; then \
 	  echo "  ok      checksum identical to the user-space reference ($$ref)"; \
 	else echo "  BAD     checksum differs from the reference: $$sum vs $$ref"; rc=1; fi; \
-	grep -o 'competitor progress .* at t+[0-9]*ms' $(SERIAL) | sed 's/.*t+//;s/ms//' | \
-	  awk 'NR>1{d=$$1-p; if(d>m)m=d} {p=$$1} END{print "longest competitor gap (ms)",m+0; exit (NR<2 || m>=1000)}' || rc=1; \
+	awk -v limit=$(YIELD_MAX_GAP_MS) ' \
+	  function sample(t, gap) { \
+	    gap = t - previous; \
+	    if (gap < 0 || finished) invalid = 1; \
+	    if (gap > longest) longest = gap; \
+	    previous = t; \
+	  } \
+	  BEGIN { previous = 0 } \
+	  /competitor progress [0-9]+\/[0-9]+ at t\+[0-9]+ms/ { \
+	    sub(/^.* at t\+/, ""); sample($$0 + 0); reports++; \
+	  } \
+	  /competitor reference checksum 0x[0-9a-f]+ after [0-9]+ ms, [0-9]+ progress line/ { \
+	    sub(/^.* after /, ""); sample($$1); expected = $$3; finished = 1; \
+	  } \
+	  END { \
+	    printf "  info    longest competitor gap %d ms (limit < %d ms, %d reports)\n", longest, limit, reports; \
+	    invalid = invalid || !finished || reports != expected || reports < 2; \
+	    if (invalid) \
+	      print "  BAD     missing or inconsistent competitor timestamps"; \
+	    exit (invalid || longest >= limit); \
+	  }' $(SERIAL) || rc=1; \
 	for pat in 'yield: stolen_ns=[1-9]' 'kernelet: stopped, exit code 0' 'INIT: done'; do \
 	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
 	done; \
