@@ -460,6 +460,7 @@ check-mem-log:
 # preemption guard is legal, and PROT_NONE goes through the withheld set.
 mem-func:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
+	@grep -qF 'MEM-CHECK ok IRQ replaces the active space under a preemption guard' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
 # E5: Linux sleeps during vm_map while the guest task retains its spin lock.
