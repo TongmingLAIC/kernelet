@@ -9,7 +9,7 @@
  *    starves and the independent reference for the checksum. If kernelet code
  *    cannot be preempted, the competitor prints nothing at all while the
  *    kernelet computes, and the gap in its timestamps is the stall. If the
- *    watch timer works, it keeps printing, and its final checksum is
+ *    host preempts the carrier, it keeps printing, and its final checksum is
  *    bit-identical to the kernelet's.
  *  - `yield-rival prodder`: the grace-period prodder, on CPU 1, until it is
  *    killed.

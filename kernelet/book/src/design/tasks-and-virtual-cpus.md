@@ -73,7 +73,6 @@ struct klet_vcpu_rec {
 	atomic_t pending;       /* virtual interrupts raised and not yet taken: the next chapter */
 	u32 preempt_info;       /* OSTD's preemption word: guard count and need-preempt bit */
 	u32 irq_off;            /* the virtual interrupt flag, inverted */
-	u32 mirrored;           /* the mirror of Linux's preemption count, two chapters on */
 	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
@@ -87,11 +86,11 @@ The record's place is what makes it fast to find: it is embedded in the endoviso
 
 <div class="background">
 
-**Linux: per-processor data and `%gs`.** Linux keeps a block of per-processor variables, and on x86-64 the segment register `%gs` points at the current processor's block, so that reading one of them is a single `mov` with a `%gs:` prefix, whichever processor the code is on. Two of those variables matter here: the pointer to the **current task**, and the **preemption count**, the nesting depth of `preempt_disable()`, which Linux raises around code that must not be preempted. The block's layout is Linux's own, so a module learns the offsets at run time.
+**Linux: per-processor data and `%gs`.** Linux keeps a block of per-processor variables, and on x86-64 the segment register `%gs` points at the current processor's block, so that reading one of them is a single `mov` with a `%gs:` prefix, whichever processor the code is on. The current-task pointer in that block identifies the running carrier. The block's layout is Linux's own, so a module learns the offsets at run time.
 
 </div>
 
-When a sandbox starts, the endovisor publishes the offsets that lead from `%gs` to the record. It computes the `%gs`-relative offset of the current-task pointer, checks it by reading the pointer back and comparing it with `current`, and publishes it in the boot arguments together with the offset of the hooks pointer inside `task_struct`, the offset of the record from the hooks, and the offset of Linux's preemption count. vOSTD then finds its record with two dependent loads and no call:
+When a sandbox starts, the endovisor publishes the offsets that lead from `%gs` to the record. It computes the `%gs`-relative offset of the current-task pointer, checks it by reading the pointer back and comparing it with `current`, and publishes it in the boot arguments together with the offset of the hooks pointer inside `task_struct` and the offset of the record from the hooks. vOSTD then finds its record with two dependent loads and no call:
 
 *Simplified from `vostd/src/vcpu.rs`: `vrec`.*
 

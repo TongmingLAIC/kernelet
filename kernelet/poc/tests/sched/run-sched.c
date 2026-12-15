@@ -3,7 +3,7 @@
  * The kernelet runtime for the scheduler experiments.
  *
  *   run-sched policy   just create the sandbox and wait
- *   run-sched coop     plus competitors in a sibling control group on the same CPUs
+ *   run-sched preempt  plus one competitor pinned to each CPU
  *   run-sched fair     plus one competitor, and measure its share of the CPUs
  *   run-sched perf     plus the same measurements on native Linux threads
  *
@@ -237,7 +237,7 @@ static uint64_t mix_round(uint64_t x)
 	return x;
 }
 
-static pid_t spawn_competitor(int slot)
+static pid_t spawn_competitor(int slot, int count)
 {
 	pid_t pid = fork();
 
@@ -245,7 +245,11 @@ static pid_t spawn_competitor(int slot)
 		uint64_t x = 0x1234567 + slot;
 
 		join_group(CG_SIB);
-		pin_to(0, 1);
+		// Keep both CPUs contended even if Linux migrates the carrier.
+		if (count == 2)
+			pin_to(slot, slot);
+		else
+			pin_to(0, 1);
 		while (!shm->stop) {
 			int i;
 
@@ -408,11 +412,11 @@ int main(void)
 	setup_cgroups();
 	pin_to(0, 1);
 
-	if (!strcmp(mode, "coop") || !strcmp(mode, "fair")) {
-		int n = !strcmp(mode, "coop") ? 2 : 1;
+	if (!strcmp(mode, "preempt") || !strcmp(mode, "fair")) {
+		int n = !strcmp(mode, "preempt") ? 2 : 1;
 
 		for (i = 0; i < n; i++)
-			comp[i] = spawn_competitor(i);
+			comp[i] = spawn_competitor(i, n);
 		say("%d competitor(s) in %s on cpu 0-1", n, CG_SIB);
 		sib_usec0 = read_key(CG_SIB "/cpu.stat", "usage_usec ");
 	}

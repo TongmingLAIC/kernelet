@@ -186,6 +186,8 @@ crate::cpu_local_cell! {
 /// picked would look like a new request, and every such switch would be
 /// followed by a reschedule for nothing.
 fn open_resched_window() {
+    // Publish the decision window before another IRQ can set a new request.
+    let _irq = crate::irq::disable_local();
     crate::vcpu::deliver_pending_no_switch();
     cpu_local::clear_need_preempt();
     RESCHED_DEFERRED.store(false);
@@ -210,25 +212,13 @@ pub(super) fn end_resched_window() {
 
 /// Preempts the current task.
 ///
-/// Not while this virtual CPU is inside [`reschedule`] or the idle loop's pick.
-/// Real OSTD never preempts kernel code from an interrupt; vOSTD does (an
-/// upcall, or a guard drop that delivers a pending virtual interrupt), and one
-/// that lands after the run queue has decided which task runs next but before
-/// the switch has masked interrupts would ask the run queue again. The run
-/// queue, which has already made the decided task its current one and put the
-/// task still running back in its queue, may then pick the running task, and
-/// `switch_to_task` would wait for ever for that task to stop running.
+/// An upcall between picking a task and switching stacks must not enter
+/// the scheduler again. The queue already lists the interrupted task as
+/// runnable. Picking it again would wait for that same task to switch out.
 ///
-/// The preemption is not lost. The upcall that asked for it has consumed its
-/// interrupt, so nothing would be left pending for a later guard drop or
-/// unmask to deliver, and it would wait for the next upcall, a watch period
-/// away. So a preemption the window stops is noted, and whoever closes the
-/// window acts on the note at once: [`processor::after_switching_to`] after the
-/// switch, `reschedule` when it decides to do nothing, and the idle loop and
-/// `reschedule`'s retry by deciding again instead of sleeping in `vcpu_idle`.
-/// Only a preemption that was stopped is acted on, and the window opens by
-/// taking what is already pending (`open_resched_window`), so that a request
-/// the decision answers does not count as one made after it.
+/// An upcall that encounters this window records a deferred request.
+/// The code that closes the window rechecks it after the switch, after a
+/// decision to keep running, or before letting the vCPU go idle.
 #[track_caller]
 pub fn might_preempt() {
     if !cpu_local::should_preempt() {

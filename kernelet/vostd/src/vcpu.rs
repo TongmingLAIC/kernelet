@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The virtual CPU: the record, the virtual-interrupt upcall, and the mirror of
-//! the kernelet's guard depth in the host's preemption count.
+//! The virtual CPU record and virtual-interrupt upcall.
 //!
 //! A carrier carries a virtual CPU, not a task. Everything in this module is the
 //! part of vOSTD that stands where hardware stands on bare metal: the local
@@ -20,35 +19,19 @@
 //! Two dependent loads then give the record. The sequence is safe at any
 //! instruction boundary: whichever processor the carrier is on, the host's
 //! current-task pointer names *this* task, and this task's hooks name this
-//! vCPU's record. Migration between the two loads changes nothing.
-//!
-//! # The mirror
-//!
-//! Every guard raises the host's own per-processor preemption count by one, with
-//! the same single instruction the host's `preempt_disable()` uses, so that the
-//! host defers an involuntary preemption of the vCPU until the kernelet's
-//! critical section ends. Dropping the last guard is a `dec` whose zero flag
-//! means "count zero and reschedule wanted" — the host folds the need-resched
-//! bit into the count, inverted, exactly so that this is one instruction — and
-//! then vOSTD asks the host to reschedule.
-//!
-//! Every `inc`/`dec`/`add`/`sub` below is a *single instruction*. That is what
-//! makes them safe: before the increment the carrier may be moved to another
-//! processor, after it it may not, so the instruction always lands on the
-//! processor the carrier is running on. Nothing may be split across a migration.
+//! vCPU's record. Linux migration preserves the carrier. A guest task switch
+//! can change the vCPU, so acquiring a pin needs a restartable lookup.
 
 use core::{
     arch::{asm, global_asm},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use crate::abi::{svc, BootArgs, VcpuRec, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK};
 
 static GS_CURRENT_TASK: AtomicUsize = AtomicUsize::new(0);
-static GS_PREEMPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TASK_HOOKS_OFF: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_VREC_OFF: AtomicUsize = AtomicUsize::new(0);
-static MIRROR_ON: AtomicU32 = AtomicU32::new(0);
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_HI: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,15 +39,10 @@ static IMAGE_TEXT_HI: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn init_host_offsets(boot: &BootArgs) {
     TASK_HOOKS_OFF.store(boot.task_hooks_off as usize, Ordering::Relaxed);
     HOOKS_VREC_OFF.store(boot.hooks_vrec_off as usize, Ordering::Relaxed);
-    GS_PREEMPT_COUNT.store(boot.gs_preempt_count as usize, Ordering::Relaxed);
     IMAGE_TEXT_LO.store(boot.image_text_lo as usize, Ordering::Relaxed);
     IMAGE_TEXT_HI.store(boot.image_text_hi as usize, Ordering::Relaxed);
     // Published last: it is what `is_up` tests.
     GS_CURRENT_TASK.store(boot.gs_current_task as usize, Ordering::Release);
-    MIRROR_ON.store(
-        if boot.mirror_preempt != 0 { 1 } else { 0 },
-        Ordering::Release,
-    );
 }
 
 /// Whether the record can be found yet.
@@ -120,96 +98,54 @@ pub(crate) fn current_id() -> u32 {
     vrec().vcpu_id
 }
 
-// ---------------------------------------------------------------------------
-// The host's preemption count
-// ---------------------------------------------------------------------------
+// A task can migrate to another vCPU on an asynchronous interrupt return
+// between loading `current` and touching the guest control word. Restart
+// just the lookup if interrupted before the final memory operation. The
+// arguments survive the upcall, and only scratch registers change before
+// the commit. Linux preemption needs no fixup because it preserves current.
+global_asm!(
+    ".pushsection .text.klet_vcpu_access, \"ax\", @progbits",
+    ".globl klet_vcpu_access",
+    ".type klet_vcpu_access, @function",
+    "klet_vcpu_access:",
+    "  mov r8, gs:[rdi]",
+    "  mov r8, [r8 + rsi]",
+    "  test cl, cl",
+    "  jnz 3f",
+    "  mov eax, [r8 + rdx]",
+    "  jmp 2f",
+    "3:",
+    "  inc dword ptr [r8 + rdx]",
+    "2:",
+    ".globl klet_vcpu_access_end",
+    "klet_vcpu_access_end:",
+    "  ret",
+    ".size klet_vcpu_access, .-klet_vcpu_access",
+    ".popsection",
+);
 
-/// Marks the mirror as raised or lowered. See [`crate::abi::VcpuRec::mirrored`].
-#[inline(always)]
-fn set_mirrored(on: bool) {
-    if !is_up() {
-        return;
-    }
-    // SAFETY: the field belongs to this vCPU's record and only vOSTD writes it.
-    unsafe { core::ptr::write_volatile(vrec().mirrored.get(), if on { 1 } else { 0 }) }
+extern "C" {
+    fn klet_vcpu_access(current: usize, hooks: usize, field: usize, increment: bool) -> u32;
+    static klet_vcpu_access_end: u8;
 }
 
-/// Whether the host's preemption count currently includes the kernelet's one.
-#[inline(always)]
-fn mirrored() -> bool {
-    if !is_up() {
-        return false;
-    }
-    // SAFETY: the field belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(vrec().mirrored.get()) != 0 }
-}
-
-/// Raises the host's preemption count by one, if it is not already raised.
+/// Reads a control word or increments it to acquire a guest pin.
 ///
-/// The guard is not decoration. The mirror is *boolean*, and the alternative — a
-/// count of transitions that vOSTD keeps balanced by construction — turned out to
-/// be beyond what could be shown correct here: OSTD's own guard and
-/// interrupt-flag lifetimes cross a context switch (`switch_to_task` takes a guard
-/// and the *next* task releases it), so the pairing has to hold across tasks and
-/// virtual CPUs, and a single unmatched decrement takes Linux's per-processor
-/// count to -1 and every task that afterwards runs on that processor with it. So
-/// the flag is the authority: raising twice is a no-op, lowering when it is not
-/// raised is a no-op, and the worst a mistake can now cost is one missed
-/// deferral. Setting the flag is adjacent to the instruction it describes, so the
-/// two never disagree at a point where the carrier could migrate.
-#[inline(always)]
-pub(crate) fn host_preempt_inc() {
-    if mirrored() {
-        return;
-    }
-    if MIRROR_ON.load(Ordering::Relaxed) != 0 {
-        let off = GS_PREEMPT_COUNT.load(Ordering::Relaxed);
-        // SAFETY: the offset names the host's own per-processor preemption count,
-        // and this is the instruction the host's `preempt_disable()` executes.
-        unsafe {
-            asm!(
-                "inc dword ptr gs:[{o}]",
-                o = in(reg) off,
-                options(nostack),
-            );
-        }
-    }
-    // *After* the count is up, never before: the flag's whole job is to say that
-    // the host's count really is the kernelet's, so that the endovisor can tell a
-    // failure of the mirror from the two instructions in which the kernelet is
-    // between the two updates. The flag is kept even when the mirror is off, which
-    // is what lets the control run measure what the mirror buys.
-    set_mirrored(true);
-}
-
-/// Lowers the host's preemption count by one and reports whether the host now
-/// both wants and may reschedule. One instruction plus a `setz`.
-#[inline(always)]
-pub(crate) fn host_preempt_dec_and_test() -> bool {
-    if !mirrored() {
-        return false;
-    }
-    // Before, never after: from here on the kernelet no longer claims the count,
-    // so a preemption in the window below is the host's right and not a failure.
-    set_mirrored(false);
-    if MIRROR_ON.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    let off = GS_PREEMPT_COUNT.load(Ordering::Relaxed);
-    let zero: u8;
-    // SAFETY: as above. The host keeps `!need_resched` in bit 31 of the same
-    // word, so a decrement to exactly zero means "no guards left and the host
-    // wants the processor".
+/// # Safety
+///
+/// `field` must name an aligned guest control word in `VcpuRec`. Incrementing
+/// the mask requires it to be clear. Ignore the return value on increment.
+#[inline]
+pub(crate) unsafe fn access_control(field: usize, increment: bool) -> u32 {
+    // SAFETY: Boot published the offsets before enabling virtual interrupts.
     unsafe {
-        asm!(
-            "dec dword ptr gs:[{o}]",
-            "setz {z}",
-            o = in(reg) off,
-            z = out(reg_byte) zero,
-            options(nostack),
-        );
+        klet_vcpu_access(
+            GS_CURRENT_TASK.load(Ordering::Relaxed),
+            TASK_HOOKS_OFF.load(Ordering::Relaxed),
+            HOOKS_VREC_OFF.load(Ordering::Relaxed) + field,
+            increment,
+        )
     }
-    zero != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +175,7 @@ pub(crate) fn has_pending() -> bool {
 // so `rsp` is realigned for the call out of `rbp` (already saved).
 //
 // Because the interrupted instruction pointer ends up on the *task's* stack,
-// `handle_virq` may switch OSTD tasks and this frame resumes later, on any
+// `klet_virq_body` may switch OSTD tasks and this frame resumes later, on any
 // vCPU. That is kernel-mode preemption.
 //
 // Stack, with S the `rsp` the interrupt returned with:
@@ -329,36 +265,24 @@ extern "C" fn klet_virq_body() -> u64 {
         panic!("the host tried to resume kernelet code at {:#x}", ip);
     }
 
-    // If no guard was held, the kernelet was not in a critical section before the
-    // upcall and is in one now, so this frame owns the host's mirrored count for
-    // its duration. If a guard was held, the mirror is already up and stays.
-    let owns_mirror = crate::task::preempt::cpu_local::get_guard_count() == 0;
-    if owns_mirror {
-        host_preempt_inc();
-    }
-
     run_handlers(rec, crate::cpu::PrivilegeLevel::Kernel);
 
-    // The `iret`: hand the mirror back and unmask, in that order.
-    let host_wants_cpu = if owns_mirror {
-        host_preempt_dec_and_test()
-    } else {
-        false
-    };
-    // SAFETY: the flag belongs to the record this upcall was entered on.
+    // SAFETY: This frame still owns the mask on its entry vCPU.
     unsafe { core::ptr::write_volatile(rec.irq_off.get(), 0) };
-    if host_wants_cpu {
-        host_yield();
-    }
 
     // Kernel-mode preemption: the interrupted instruction pointer is on this
     // task's stack, so the task may be switched away here and resume later on any
     // vCPU. Only if it holds no guard, which is OSTD's own rule.
-    if crate::task::preempt::cpu_local::get_guard_count() == 0 {
-        crate::task::scheduler::might_preempt();
+    crate::task::scheduler::might_preempt();
+    // A guest switch could have resumed this lookup on another vCPU.
+    // Restart only before the increment, never after it has committed.
+    let start = klet_vcpu_access as *const () as usize;
+    let end = core::ptr::addr_of!(klet_vcpu_access_end) as usize;
+    if (start..end).contains(&ip) {
+        start as u64
+    } else {
+        ip as u64
     }
-
-    ip as u64
 }
 
 /// Takes every pending virtual interrupt of `rec` and runs what it means.
@@ -402,47 +326,13 @@ fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
     }
 }
 
-crate::cpu_local_cell! {
-    /// Whether this vCPU is inside `handle_virq`. Stops the guard-drop delivery
-    /// path from recursing into the handler it is running under.
-    static IN_VIRQ: bool = false;
-}
-
-/// Delivers pending virtual interrupts from ordinary kernelet code, which is what
-/// a guard drop does when it finds one that arrived while interrupts were masked.
-pub(crate) fn handle_virq() {
-    if IN_VIRQ.load() {
-        return;
-    }
-    IN_VIRQ.store(true);
-
-    {
-        // Masking while the handlers run is what the upcall gets from the
-        // endovisor; here vOSTD does it itself, and dropping the guard hands the
-        // mirror back and asks the host to reschedule if it wanted to.
-        let _guard = crate::irq::disable_local();
-        run_handlers(vrec(), crate::cpu::PrivilegeLevel::Kernel);
-    }
-
-    // Cleared before the switch below, because the switch may not come back on
-    // this vCPU.
-    IN_VIRQ.store(false);
-    crate::task::scheduler::might_preempt();
-}
-
-/// Drains pending interrupts within the caller's scheduling or user-context
-/// update. On return from guest userspace, the kernel's user-interrupt hook
-/// can schedule after vOSTD has published the saved registers and unmasked.
+/// Drains pending interrupts without changing the caller's IRQ mask or
+/// switching tasks. Callers include the scheduler and the user return path.
 pub(crate) fn deliver_no_switch(privilege: crate::cpu::PrivilegeLevel) {
-    if !is_up() || IN_VIRQ.load() {
+    if !is_up() {
         return;
     }
-    IN_VIRQ.store(true);
-    {
-        let _guard = crate::irq::disable_local();
-        run_handlers(vrec(), privilege);
-    }
-    IN_VIRQ.store(false);
+    crate::task::preempt::cpu_local::with_irqs_masked(|| run_handlers(vrec(), privilege));
 }
 
 /// Runs the pending virtual interrupts, if there are any, without switching
@@ -454,34 +344,9 @@ pub(crate) fn deliver_pending_no_switch() {
     }
 }
 
-/// Whether this virtual CPU is inside a virtual-interrupt upcall.
-#[inline]
-pub(crate) fn in_upcall() -> bool {
-    is_up() && IN_VIRQ.load()
-}
-
-/// Called from a guard drop that has just brought the depth to zero.
-#[inline]
-pub(crate) fn deliver_if_pending() {
-    if has_pending() {
-        handle_virq();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Services
 // ---------------------------------------------------------------------------
-
-/// Asks the host to reschedule: the kernelet's last guard just went away and
-/// the host wants this processor.
-#[inline]
-pub(crate) fn host_yield() {
-    if !is_up() {
-        return;
-    }
-    // SAFETY: the service runs on the carrier's own stack and returns.
-    unsafe { (svc().vcpu_yield)() }
-}
 
 /// Makes virtual CPU `id` take a KICK as soon as it can. What a reschedule IPI
 /// is on bare metal.

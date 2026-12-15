@@ -187,7 +187,7 @@ The bridge records a fresh 16-byte random key before requesting any retained san
 
 The bridge supplies the saved key, the process pidfd, and the two peer sockets. The control socket carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements. The data socket carries workload input, output and EOF notifications. The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control socket usable. The endovisor retains its own references and watches the pidfd. Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
 
-**Temporary transport ABI.** Image ABI 9 with the agent-transfer boot requirement exposes the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
+**Temporary transport ABI.** Image ABI 10 with the agent-transfer boot requirement exposes the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
 
 `bridge: vcpu_exec_fd = ioctl(sandbox_fd, KLET_GET_VCPU_EXEC_FD, &vcpu_index); carrier_host_pid = fork()`
 

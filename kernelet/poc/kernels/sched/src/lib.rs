@@ -2,13 +2,9 @@
 
 //! The sched kernel: a kernel proper with **its own task scheduler**.
 //!
-//! Everything below is safe Rust written against real OSTD's scheduler-injection
-//! interface — [`ostd::task::scheduler::inject_scheduler`], the [`Scheduler`] and
-//! [`LocalRunQueue`] traits, [`UpdateFlags`], [`EnqueueFlags`] — so it would
-//! compile against Asterinas's OSTD unchanged. What it proves is that the
-//! *kernelet's* scheduler is what decides which kernelet task runs, on a Linux
-//! host, on virtual CPUs that Linux schedules and knows nothing about.
-//!
+//! This kernel uses OSTD's scheduler-injection interface. The preemption
+//! scenario also samples carrier time through vOSTD's diagnostic API.
+
 //! # The policy
 //!
 //! Strict priority, round-robin within a priority level with a 5 ms slice,
@@ -517,16 +513,6 @@ fn burn_us(us: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Statistics
-// ---------------------------------------------------------------------------
-
-static LOCK_OPS: AtomicU64 = AtomicU64::new(0);
-static LOCK_MAX_WAIT: AtomicU64 = AtomicU64::new(0);
-static SHARED: SpinLock<u64> = SpinLock::new(0);
-static OVERSTAYS: AtomicU64 = AtomicU64::new(0);
-static OVERSTAY_MAX: AtomicU64 = AtomicU64::new(0);
-
-// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -555,8 +541,7 @@ pub fn main() {
 
     match m {
         "policy" => scenario_policy(),
-        "coop" => scenario_coop(false),
-        "coop-over" => scenario_coop(true),
+        "preempt" => scenario_preempt(),
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
@@ -884,61 +869,65 @@ fn scenario_policy() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: cooperative — spin locks while Linux preempts the carriers
+// Scenario 2: host preemption, guest scheduling and virtual interrupts
 // ---------------------------------------------------------------------------
 
-/// Nothing is pinned here, on purpose: a task that migrates between virtual CPUs
-/// is also a carrier that Linux may move between processors, and the question the
-/// experiment asks — is a carrier ever descheduled in the middle of a critical
-/// section — has to be asked of a carrier that has been preempted and moved.
-fn scenario_coop(overstayer: bool) {
-    for i in 0..4u32 {
-        kernel_task(10 + i, 1, None, move || {
-            while !past_deadline() {
-                for _ in 0..200 {
-                    let t0 = read_tsc();
-                    let mut g = SHARED.lock();
-                    *g += 1;
-                    // A short critical section: a handful of memory operations.
-                    let mut x = *g;
-                    for _ in 0..16 {
-                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    }
-                    *g ^= x & 1;
-                    drop(g);
-                    let waited = read_tsc() - t0;
-                    LOCK_OPS.fetch_add(1, Ordering::Relaxed);
-                    LOCK_MAX_WAIT.fetch_max(waited, Ordering::Relaxed);
-                }
-            }
-        })
-        .start();
-    }
+fn scenario_preempt() {
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
+    static HANDLER_STOLEN: AtomicU64 = AtomicU64::new(0);
+    static PEER_RAN: AtomicBool = AtomicBool::new(false);
+    static LOCK: SpinLock<()> = SpinLock::new(());
 
-    if overstayer {
-        kernel_task(20, 1, None, || {
-            while !past_deadline() {
-                let t0 = read_tsc();
-                {
-                    let _guard = disable_preempt();
-                    burn_us(10_000);
-                }
-                OVERSTAYS.fetch_add(1, Ordering::Relaxed);
-                OVERSTAY_MAX.fetch_max(read_tsc() - t0, Ordering::Relaxed);
+    kernel_task(10, 1, Some(0), || {
+        ostd::timer::register_callback_on_cpu(|| {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+            if TEST_HANDLER.swap(false, Ordering::Relaxed) {
+                let start = ostd::klet::stolen_ns();
+                burn_us(100_000);
+                HANDLER_STOLEN.store(ostd::klet::stolen_ns() - start, Ordering::Relaxed);
             }
-        })
-        .start();
-    }
+        });
+        let peer = kernel_task(11, 1, Some(0), || {
+            PEER_RAN.store(true, Ordering::Relaxed);
+        });
+        // Queue the peer under the lock so it cannot win an earlier slice.
+        let lock = LOCK.lock();
+        peer.start();
 
-    reaper(|| {
+        let irq = ostd::irq::disable_local();
+        let before = TICKS.load(Ordering::Relaxed);
+        let start = ostd::klet::stolen_ns();
+        burn_us(100_000);
+        let masked = ostd::klet::stolen_ns() - start;
+        assert_eq!(TICKS.load(Ordering::Relaxed), before);
+        // Stretch one pending callback to observe Linux switching the
+        // carrier out inside the handler as well as under each guard.
+        TEST_HANDLER.store(true, Ordering::Relaxed);
+        drop(irq);
+        let handler = HANDLER_STOLEN.load(Ordering::Relaxed);
+        assert!(handler > 0);
+        let unmasked = TICKS.load(Ordering::Relaxed);
+        assert!(unmasked > before);
+
+        let start = ostd::klet::stolen_ns();
+        burn_us(200_000);
+        let stolen = ostd::klet::stolen_ns() - start;
+        let ticks = TICKS.load(Ordering::Relaxed) - unmasked;
+        assert!(masked > 0 && stolen > 0);
+        assert!(ticks >= SLICE_TICKS as u64);
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        drop(lock);
+        ostd::task::scheduler::might_preempt();
+        assert!(PEER_RAN.load(Ordering::Relaxed));
         println!(
-            "SCHED-RESULT coop lock_ops={} max_lock_wait_cycles={} overstays={} max_overstay_cycles={}",
-            LOCK_OPS.load(Ordering::Relaxed),
-            LOCK_MAX_WAIT.load(Ordering::Relaxed),
-            OVERSTAYS.load(Ordering::Relaxed),
-            OVERSTAY_MAX.load(Ordering::Relaxed)
+            "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
+            masked, stolen, handler, ticks
         );
-    });
+    })
+    .start();
+
+    reaper(|| {});
 }
 
 // ---------------------------------------------------------------------------
