@@ -19,9 +19,8 @@
 //!   interrupt arrives.
 //! - **The decision window.** vOSTD preempts kernel code from an upcall, which
 //!   real OSTD never does, so `reschedule` and the idle loop mark the stretch
-//!   from a scheduling decision to the switch (`IN_RESCHED`), `might_preempt`
-//!   only notes a preemption asked for inside it (`RESCHED_DEFERRED`), and
-//!   whoever closes the window acts on the note (see [`might_preempt`]).
+//!   from a scheduling decision to the switch (`IN_RESCHED`). Requests stay
+//!   in `need_preempt` until the next decision (see [`might_preempt`]).
 //!
 //! The first replaces OSTD's mechanism; the other two are additions to OSTD's
 //! own logic. All three are in this file.
@@ -170,37 +169,16 @@ crate::cpu_local_cell! {
     /// Whether this virtual CPU is between a scheduling decision and the switch
     /// that carries it out.
     static IN_RESCHED: bool = false;
-    /// Whether `might_preempt` found a preemption due inside that window and
-    /// left it for whoever closes the window.
-    static RESCHED_DEFERRED: bool = false;
 }
 
-/// Opens the window before a scheduling decision.
-///
-/// First the virtual interrupts already pending are taken, without switching:
-/// whatever they ask for (a KICK's "look again", a tick's end of a slice) is
-/// asked before the decision, and the decision answers it. So `need_preempt`
-/// is cleared after them, and only an interrupt that arrives once the decision
-/// has started can leave a note for the window's end. Taken later, at the
-/// unmask that ends the decision, the KICK of the very wake-up the decision
-/// picked would look like a new request, and every such switch would be
-/// followed by a reschedule for nothing.
+/// Consume requests that the upcoming decision will answer. An interrupt
+/// delivered when the mask drops can set `need_preempt` again. Only the
+/// next scheduling decision may clear that request.
 fn open_resched_window() {
-    // Publish the decision window before another IRQ can set a new request.
     let _irq = crate::irq::disable_local();
     crate::vcpu::deliver_pending_no_switch();
     cpu_local::clear_need_preempt();
-    RESCHED_DEFERRED.store(false);
     IN_RESCHED.store(true);
-}
-
-/// Takes the note `might_preempt` leaves when the window stops it.
-pub(super) fn take_deferred() -> bool {
-    let d = RESCHED_DEFERRED.load();
-    if d {
-        RESCHED_DEFERRED.store(false);
-    }
-    d
 }
 
 /// Ends the window [`reschedule`] opened: called by the switched-to task in
@@ -216,31 +194,25 @@ pub(super) fn end_resched_window() {
 /// the scheduler again. The queue already lists the interrupted task as
 /// runnable. Picking it again would wait for that same task to switch out.
 ///
-/// An upcall that encounters this window records a deferred request.
-/// The code that closes the window rechecks it after the switch, after a
-/// decision to keep running, or before letting the vCPU go idle.
+/// Both an upcall and synchronous IRQ delivery can set `need_preempt`.
+/// Leave it set during the decision and check it again after the switch
+/// or a decision to keep running.
 #[track_caller]
 pub fn might_preempt() {
-    if !cpu_local::should_preempt() {
-        return;
-    }
-    if IN_RESCHED.load() {
-        RESCHED_DEFERRED.store(true);
-        return;
-    }
-    // The first switch abandons this CPU's bootstrap stack. Let the kernel
-    // initialize its per-CPU state before its explicit first scheduling point.
-    if processor::current_task().is_none() {
-        return;
-    }
-    reschedule(|local_rq| {
-        let next_task_opt = local_rq.try_pick_next();
-        if let Some(next_task) = next_task_opt {
-            ReschedAction::SwitchTo(next_task.clone())
-        } else {
-            ReschedAction::DoNothing
+    while cpu_local::should_preempt() {
+        // The first switch abandons the bootstrap stack. Let each vCPU
+        // finish initialization before its explicit first scheduling point.
+        if IN_RESCHED.load() || processor::current_task().is_none() {
+            return;
         }
-    })
+        reschedule(|local_rq| {
+            if let Some(next_task) = local_rq.try_pick_next() {
+                ReschedAction::SwitchTo(next_task.clone())
+            } else {
+                ReschedAction::DoNothing
+            }
+        });
+    }
 }
 
 /// Blocks the current task unless `has_unparked()` returns `true`.
@@ -276,6 +248,7 @@ where
 
         ReschedAction::Retry
     });
+    might_preempt();
 }
 
 /// Unblocks a target task.
@@ -348,7 +321,8 @@ pub(super) fn yield_now() {
         } else {
             ReschedAction::DoNothing
         }
-    })
+    });
+    might_preempt();
 }
 
 /// The bootstrap context of a virtual CPU that has nothing to do yet.
@@ -369,11 +343,6 @@ pub(crate) fn vcpu_idle_loop() -> ! {
             Some(task) => processor::switch_to_task(task),
             None => {
                 end_resched_window();
-                // A KICK stopped by the window has consumed its pending bit,
-                // so vcpu_idle would sleep through it: decide again.
-                if take_deferred() {
-                    continue;
-                }
                 crate::vcpu::idle(0)
             }
         }
@@ -402,23 +371,14 @@ where
         match action {
             ReschedAction::DoNothing => {
                 end_resched_window();
-                // A preemption the window stopped. Recursion needs another
-                // one stopped in the next, equally short, window.
-                if take_deferred() {
-                    might_preempt();
-                }
                 return;
             }
             ReschedAction::Retry => {
                 // Nothing to run on this virtual CPU. Spin a little in case a
                 // sibling is about to enqueue something, then give the host
                 // processor back until a virtual interrupt says otherwise.
-                // But not after a preemption the window stopped, whose
-                // interrupt is consumed: decide again at once.
                 spins += 1;
-                if take_deferred() {
-                    core::hint::spin_loop();
-                } else if spins >= IDLE_SPINS {
+                if spins >= IDLE_SPINS {
                     crate::vcpu::idle(0);
                 } else {
                     core::hint::spin_loop();

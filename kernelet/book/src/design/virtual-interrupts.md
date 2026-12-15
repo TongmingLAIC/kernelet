@@ -198,7 +198,9 @@ Kernel-mode preemption has a hazard of its own with floating-point state. From a
 
 An upcall must not preempt inside `reschedule`, between its decision and its switch. `reschedule` holds no preemption guard, since on a machine nothing preempts OSTD's kernel code, so an upcall can land between the two. By then the run queue's bookkeeping already names the chosen task current and has put the still-running task back among the waiting. A second decision could pick the running task. Before switching to a task, OSTD waits until the processor that last ran it has finished saving it, so a task that waits for itself waits forever and the processor hangs.
 
-So vOSTD flags that window and defers any preemption to its end. `open_resched_window`, the first thing `reschedule` does, masks virtual interrupts and runs whatever virtual interrupts are already pending, without switching, so that whatever they ask for is answered by the decision about to be made; then it clears need-preempt and sets a flag in the virtual CPU's local storage. While the flag is set, `might_preempt` only records a note, because need-preempt alone would wait for the next upcall, the bit that asked for it having been consumed. Whoever closes the window (the completed switch, the decision to do nothing, or the retry that decides again) acts on the note at once, by preempting or, for the retry, by deciding again instead of sleeping. A request made under a guard waits for a guest scheduling point after the guard drops.
+At the start of a decision, `open_resched_window` masks virtual interrupts, handles pending events, clears `need_preempt` and sets `IN_RESCHED`. The decision about to run accounts for all requests up to that point. While `IN_RESCHED` is set, `might_preempt` cannot enter the scheduler again.
+
+A KICK can arrive after the scheduler releases an empty run queue but before it restores virtual interrupts. Restoring interrupts consumes the KICK and sets `need_preempt` just as an upcall would. The scheduler checks that same bit after switching tasks, after deciding to keep running and [before going idle](tasks-and-virtual-cpus.md#idling). Only the next decision clears it. A request made under a guard waits for a guest scheduling point after the guard drops.
 
 ## Interrupts off, and guards
 
@@ -262,9 +264,9 @@ A kick whose bit is already set does nothing at all, so a thousand kicks before 
 
 ## When a bit is delivered
 
-A virtual interrupt reaches its handler by whichever of four paths comes first: the upcall, at a watch firing that finds the kernelet in kernelet code with virtual interrupts enabled and stack to spare; the unmask; the return from user mode; or the start of the next scheduling decision. A bit left pending for any reason, because the carrier was in a service, had too little stack, or was off its processor, is delivered by the first of those that comes, or by a later watch firing that can redirect.
+vOSTD handles pending bits in an upcall, when it unmasks virtual interrupts, on return from user mode or `vcpu_idle`, and at the start of a scheduling decision. The first of these paths to run takes the bit. Even when a pending KICK prevents sleep, `vcpu_idle` returns with a TICK so that timer callbacks can check their deadlines.
 
-The firing comes within one period if the carrier is on its processor when that period expires; there is no bound while Linux keeps the carrier off a processor, or takes it off before each period ends.
+The next periodic watch firing comes within one period if the carrier is on its processor when that period expires; there is no bound while Linux keeps the carrier off a processor, or takes it off before each period ends.
 
 ```mermaid
 flowchart TB
@@ -277,7 +279,7 @@ flowchart TB
     stub --> h["TICK: timer callbacks;<br/>KICK: set need-preempt"]
     h --> pre["irq_off := 0;<br/>might_preempt()"]
     pre --> ret["pop all, ret"]
-    pend --> later["delivered at unmask,<br/>the return from user mode, the next<br/>scheduling decision, or the next firing"]
+    pend --> later["delivered at unmask,<br/>return from user mode or idle,<br/>the next decision or firing"]
 ```
 
 <div class="recap">

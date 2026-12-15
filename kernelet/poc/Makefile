@@ -344,7 +344,8 @@ check-sched-fpu:
 
 check-sched-preempt:
 	@rc=0; \
-	for pat in 'SCHED-RESULT preempt' 'SCHED-DONE' 'competitor rounds [1-9]' 'kernelet: stopped, exit code 0'; do \
+	for pat in 'SCHED-IDLE bootstrap ok calls=0' 'SCHED-IDLE retry ok calls=1' \
+	           'SCHED-RESULT preempt' 'SCHED-DONE' 'competitor rounds [1-9]' 'kernelet: stopped, exit code 0'; do \
 	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
 	done; \
 	for pat in $(CHECK_BAD); do \

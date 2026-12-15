@@ -243,6 +243,8 @@ struct PrioRunQueue {
     /// exiting task is gone from `current` by the time the next one is picked, and
     /// the reference model has to be able to see which one it was.
     dequeued: u32,
+    /// Exercise the empty-queue wakeup only on the second preemption-test vCPU.
+    check_idle: bool,
 }
 
 impl PrioRunQueue {
@@ -255,6 +257,7 @@ impl PrioRunQueue {
             reason: 4,
             ticks: 0,
             dequeued: 0,
+            check_idle: vcpu == 1 && mode() == "preempt",
         }
     }
 
@@ -348,6 +351,16 @@ impl Scheduler<Task> for PrioScheduler {
             .disable_irq()
             .lock();
         f(&mut *rq);
+        if rq.check_idle
+            && rq.current.is_none()
+            && ostd::irq::InterruptLevel::current().is_task_context()
+        {
+            // Release the queue but keep its IRQ mask until the remote KICK
+            // is pending. The final unmask must deliver it synchronously.
+            let irq = ostd::irq::disable_local();
+            drop(rq);
+            idle_wakeup::after_empty_pick(irq);
+        }
     }
 }
 
@@ -872,12 +885,56 @@ fn scenario_policy() {
 // Scenario 2: host preemption, guest scheduling and virtual interrupts
 // ---------------------------------------------------------------------------
 
+/// Force a KICK between an empty scheduling decision and the IRQ unmask.
+/// The first pick is on the bootstrap stack. After that task exits, let
+/// the retry loop actually idle once so we know its spin phase has ended.
+mod idle_wakeup {
+    use super::*;
+
+    const PATHS: [&str; 2] = ["bootstrap", "retry"];
+    static EMPTY_PICKS: AtomicU64 = AtomicU64::new(0);
+    static KICKS_SENT: AtomicU64 = AtomicU64::new(0);
+
+    fn wait_for(counter: &AtomicU64, expected: u64) {
+        while counter.load(Ordering::Acquire) < expected {
+            assert!(!past_deadline(), "timed out coordinating the idle wakeup");
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn after_empty_pick(irq: DisabledLocalIrqGuard) {
+        let sent = KICKS_SENT.load(Ordering::Acquire);
+        if sent >= PATHS.len() as u64 || ostd::klet::idle_calls() != sent {
+            return;
+        }
+        EMPTY_PICKS.store(sent + 1, Ordering::Release);
+        wait_for(&KICKS_SENT, sent + 1);
+        drop(irq);
+        assert!(Task::need_yield());
+    }
+
+    pub(super) fn run() {
+        for (round, path) in PATHS.into_iter().enumerate() {
+            let expected_calls = round as u64;
+            let peer = kernel_task(20 + round as u32, 1, Some(1), move || {
+                assert_eq!(ostd::klet::idle_calls(), expected_calls);
+                println!("SCHED-IDLE {} ok calls={}", path, expected_calls);
+            });
+            wait_for(&EMPTY_PICKS, expected_calls + 1);
+            peer.start();
+            KICKS_SENT.store(expected_calls + 1, Ordering::Release);
+        }
+    }
+}
+
 fn scenario_preempt() {
     static TICKS: AtomicU64 = AtomicU64::new(0);
     static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
     static HANDLER_STOLEN: AtomicU64 = AtomicU64::new(0);
     static PEER_RAN: AtomicBool = AtomicBool::new(false);
     static LOCK: SpinLock<()> = SpinLock::new(());
+
+    idle_wakeup::run();
 
     kernel_task(10, 1, Some(0), || {
         ostd::timer::register_callback_on_cpu(|| {

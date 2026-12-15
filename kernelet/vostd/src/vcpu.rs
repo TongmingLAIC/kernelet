@@ -361,9 +361,11 @@ pub fn boot(id: u32) {
     unsafe { (svc().vcpu_boot)(id as u64) }
 }
 
-/// Sleeps until something happens. OSTD's idle, for a virtual CPU.
+/// Sleeps only if the vCPU still has no scheduling request.
 pub(crate) fn idle(deadline_ns: u64) {
-    if !is_up() {
+    use crate::task::preempt::cpu_local;
+
+    if !is_up() || cpu_local::need_preempt() {
         return;
     }
     // vcpu_idle counts as a sleeping service, and is a drain point for
@@ -371,8 +373,19 @@ pub(crate) fn idle(deadline_ns: u64) {
     crate::sync::r2::assert_no_spin_lock("vcpu_idle");
     crate::sync::r2::assert_irqs_enabled("vcpu_idle");
     crate::mm::vm_space::retire::drain_if_safe();
-    // SAFETY: the service sleeps on the current kernelet stack and returns.
-    unsafe { (svc().vcpu_idle)(deadline_ns) }
+
+    // An IRQ can consume a KICK and set need_preempt even during the
+    // retire drain. Mask delivery from the final check through host entry.
+    // Later kicks stay pending, so the host sees them or wakes the carrier.
+    cpu_local::with_irqs_masked(|| {
+        if cpu_local::need_preempt() {
+            return;
+        }
+        #[cfg(feature = "track-idle-calls")]
+        crate::klet::IDLE_CALLS.store(crate::klet::idle_calls() + 1);
+        // SAFETY: the host checks pending events independently of the mask.
+        unsafe { (svc().vcpu_idle)(deadline_ns) }
+    });
     // An idle return raises a timer interrupt, including when a pending kick
     // prevented sleep. Service it before the idle task tests for preemption.
     deliver_pending_no_switch();

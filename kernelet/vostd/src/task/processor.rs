@@ -152,9 +152,6 @@ pub(super) unsafe fn after_switching_to() {
 
     drop(prev);
 
-    // A handler may already have consumed the interrupt that requested
-    // a switch during the scheduling decision.
-    if super::scheduler::take_deferred() {
-        super::scheduler::might_preempt();
-    }
+    // Dropping the IRQ guard can itself deliver a reschedule request.
+    super::scheduler::might_preempt();
 }

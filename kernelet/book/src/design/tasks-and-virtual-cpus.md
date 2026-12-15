@@ -121,6 +121,8 @@ A sibling can queue a task on an application processor while its bootstrap callb
 
 A virtual CPU with nothing to run calls `vcpu_idle`, and its carrier sleeps in Linux until something is pending. Spinning would burn the sandbox's share of a real processor for nothing. The sleep is *killable*, so that `SIGKILL` ends it, which is how a sandbox is stopped.
 
+Before calling the host, vOSTD masks local virtual interrupt delivery and checks `need_preempt`. A KICK already handled by the guest sets that bit, so the vCPU skips the call and checks the run queue again. A later KICK stays pending until the host has checked for it or woken the carrier. The mask affects only guest delivery. Linux interrupts and wakeups remain enabled.
+
 *Simplified from `endovisor/carrier.c`: `klet_do_vcpu_idle`.*
 
 ```c
@@ -155,10 +157,13 @@ fn set_need_preempt(cpu_id: CpuId) {
 
 fn reschedule<F>(mut f: F)                       // the heart of every scheduling decision
 where F: FnMut(&mut LocalRunQueue) -> ReschedAction {
-    open_resched_window();                       // clears need-preempt; the next chapter says what else it does
     let next_task = loop {
+        open_resched_window();                   // clears need-preempt for this decision
         match f(local_run_queue) {
-            ReschedAction::DoNothing => return,
+            ReschedAction::DoNothing => {
+                end_resched_window();
+                return;                          // the caller rechecks need-preempt
+            }
             ReschedAction::Retry => {            // nothing runnable here
                 spins += 1;
                 if spins >= IDLE_SPINS { crate::vcpu::idle(0); } else { spin_loop(); }
