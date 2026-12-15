@@ -41,15 +41,17 @@ A wake-up across virtual CPUs took 11.78 µs at the median, compared with 361 ns
 
 ## Fairness
 
-The sandbox's control group and a sibling group have equal weight and share the same two processors. The sibling runs busy loops for ten seconds (`make -C poc sched-fair`). Each row is one boot. The sibling's share is its CPU time divided by elapsed wall time, so an even split gives it one processor.
+The sandbox's control group and a sibling group have equal weight and share the same two processors. The sibling runs one busy loop for ten seconds (`make -C poc sched-fair`). Each row is one boot. The sibling's share is its CPU time divided by elapsed wall time, so an even split gives it one processor.
 
-| the sandbox runs | the sibling's share, in processors | runnable tasks of the sandbox that Linux saw at once |
+| the sandbox runs | the sibling's share, in processors | maximum number of carriers sampled runnable |
 |---|---|---|
 | 1 task | 0.998 | 2 |
 | 50 tasks | 0.995 | 2 |
 | 50 tasks and one that holds a guard for 10 ms at a time | 0.996 | 2 |
 
-Linux saw at most two runnable tasks in the sandbox, its two carriers, even when the kernelet scheduled fifty tasks and a guard holder. The sibling's share varied by 0.34% across the three boots.
+The driver reads `/proc` for the two carrier PIDs about every 5 ms. The last column gives the largest number in state `R` in one sample. The sibling's share varied by 0.34% across the three boots.
+
+Linux schedules the carriers. The guest scheduler keeps its own run queues and switches tasks on those carriers, so adding guest tasks creates no additional Linux tasks.
 
 The extra task repeatedly holds a guest preemption guard for 10 ms. Linux can still schedule the sibling group during that interval. The table measures CPU share over the whole run. It gives no bound on how long a particular task waits to run.
 

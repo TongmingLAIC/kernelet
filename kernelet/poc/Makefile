@@ -345,7 +345,8 @@ check-sched-fpu:
 check-sched-preempt:
 	@rc=0; \
 	for pat in 'SCHED-IDLE bootstrap ok calls=0' 'SCHED-IDLE retry ok calls=1' \
-	           'SCHED-RESULT preempt' 'SCHED-DONE' 'competitor rounds [1-9]' 'kernelet: stopped, exit code 0'; do \
+	           'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
+	           'competitor 0 cpus=0-0 rounds=[1-9]' 'competitor 1 cpus=1-1 rounds=[1-9]'; do \
 	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
 	done; \
 	for pat in $(CHECK_BAD); do \
@@ -358,7 +359,7 @@ check-sched-preempt:
 check-sched-fair:
 	@rc=0; \
 	for f in $(SCHED_FAIR1) $(SCHED_FAIR50) $(SCHED_FAIR50O); do \
-	  echo "--- $$(basename $$f)"; grep -E 'SIB-USEC|KLET-USEC|competitor rounds|runnable task|STATS|SCHED-RESULT fair' $$f | sed 's/\r$$//'; \
+	  echo "--- $$(basename $$f)"; grep -E 'SIB-USEC|KLET-USEC|competitor .* rounds=|sampled_runnable_carriers_max=|STATS|SCHED-RESULT fair' $$f | sed 's/\r$$//'; \
 	done; \
 	s1=$$(grep -o 'SIB-USEC [0-9]*' $(SCHED_FAIR1) | tail -1 | awk '{print $$2}'); \
 	s2=$$(grep -o 'SIB-USEC [0-9]*' $(SCHED_FAIR50) | tail -1 | awk '{print $$2}'); \
@@ -383,10 +384,9 @@ check-sched-fair:
 	  echo "  ok      and it is close to the ideal of one of the two shared processors"; \
 	else echo "  BAD     the sibling's share is $$2 processors, not close to 1"; rc=1; fi; \
 	for f in $(SCHED_FAIR1) $(SCHED_FAIR50) $(SCHED_FAIR50O); do \
-	  n=$$(grep -o 'at most [0-9]* runnable' $$f | tail -1 | awk '{print $$3}'); \
-	  if [ "$${n:-99}" -le 3 ]; then \
-	    echo "  ok      $$(basename $$f): the host never saw more than $$n runnable task(s) of the sandbox"; \
-	  else echo "  BAD     $$(basename $$f): the host saw $$n runnable tasks of the sandbox"; rc=1; fi; \
+	  for pat in 'sampled_runnable_carriers_max=[0-9]+' 'competitor 0 cpus=0-1 rounds=[1-9]'; do \
+	    grep -qE "$$pat" $$f || { echo "  MISSING $$(basename $$f): $$pat"; rc=1; }; \
+	  done; \
 	  $(call CHECK_UNLOAD,$$f); \
 	  for pat in $(CHECK_BAD); do \
 	    if grep -qF "$$pat" $$f; then echo "  BAD     $$(basename $$f) contains $$pat"; rc=1; fi; \

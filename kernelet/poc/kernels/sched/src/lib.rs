@@ -930,7 +930,7 @@ mod idle_wakeup {
 fn scenario_preempt() {
     static TICKS: AtomicU64 = AtomicU64::new(0);
     static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
-    static HANDLER_STOLEN: AtomicU64 = AtomicU64::new(0);
+    static HANDLER_STOLEN_NS: AtomicU64 = AtomicU64::new(0);
     static PEER_RAN: AtomicBool = AtomicBool::new(false);
     static LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -940,9 +940,9 @@ fn scenario_preempt() {
         ostd::timer::register_callback_on_cpu(|| {
             TICKS.fetch_add(1, Ordering::Relaxed);
             if TEST_HANDLER.swap(false, Ordering::Relaxed) {
-                let start = ostd::klet::stolen_ns();
+                let start_ns = ostd::klet::stolen_ns();
                 burn_us(100_000);
-                HANDLER_STOLEN.store(ostd::klet::stolen_ns() - start, Ordering::Relaxed);
+                HANDLER_STOLEN_NS.store(ostd::klet::stolen_ns() - start_ns, Ordering::Relaxed);
             }
         });
         let peer = kernel_task(11, 1, Some(0), || {
@@ -953,25 +953,25 @@ fn scenario_preempt() {
         peer.start();
 
         let irq = ostd::irq::disable_local();
-        let before = TICKS.load(Ordering::Relaxed);
-        let start = ostd::klet::stolen_ns();
+        let ticks_before_mask = TICKS.load(Ordering::Relaxed);
+        let start_ns = ostd::klet::stolen_ns();
         burn_us(100_000);
-        let masked = ostd::klet::stolen_ns() - start;
-        assert_eq!(TICKS.load(Ordering::Relaxed), before);
+        let masked_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        assert_eq!(TICKS.load(Ordering::Relaxed), ticks_before_mask);
         // Stretch one pending callback to observe Linux switching the
         // carrier out inside the handler as well as under each guard.
         TEST_HANDLER.store(true, Ordering::Relaxed);
         drop(irq);
-        let handler = HANDLER_STOLEN.load(Ordering::Relaxed);
-        assert!(handler > 0);
-        let unmasked = TICKS.load(Ordering::Relaxed);
-        assert!(unmasked > before);
+        let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
+        assert!(handler_stolen_ns > 0);
+        let ticks_at_unmask = TICKS.load(Ordering::Relaxed);
+        assert!(ticks_at_unmask > ticks_before_mask);
 
-        let start = ostd::klet::stolen_ns();
+        let start_ns = ostd::klet::stolen_ns();
         burn_us(200_000);
-        let stolen = ostd::klet::stolen_ns() - start;
-        let ticks = TICKS.load(Ordering::Relaxed) - unmasked;
-        assert!(masked > 0 && stolen > 0);
+        let lock_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        let ticks = TICKS.load(Ordering::Relaxed) - ticks_at_unmask;
+        assert!(masked_stolen_ns > 0 && lock_stolen_ns > 0);
         assert!(ticks >= SLICE_TICKS as u64);
         assert!(!PEER_RAN.load(Ordering::Relaxed));
         drop(lock);
@@ -979,7 +979,7 @@ fn scenario_preempt() {
         assert!(PEER_RAN.load(Ordering::Relaxed));
         println!(
             "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
-            masked, stolen, handler, ticks
+            masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks
         );
     })
     .start();

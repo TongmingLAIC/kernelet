@@ -130,8 +130,10 @@ static void join_group(const char *cg)
 		return;
 	snprintf(path, sizeof(path), "%s/cgroup.procs", cg);
 	snprintf(pid, sizeof(pid), "%d", getpid());
-	if (write_file(path, pid) != 0)
+	if (write_file(path, pid) != 0) {
 		say("cannot join %s: %s", cg, strerror(errno));
+		_exit(EXIT_FAILURE);
+	}
 }
 
 static void pin_to(int lo, int hi)
@@ -142,15 +144,27 @@ static void pin_to(int lo, int hi)
 	CPU_ZERO(&set);
 	for (i = lo; i <= hi; i++)
 		CPU_SET(i, &set);
-	sched_setaffinity(0, sizeof(set), &set);
+	if (sched_setaffinity(0, sizeof(set), &set) < 0) {
+		say("cannot pin to CPUs %d-%d: %s", lo, hi, strerror(errno));
+		_exit(EXIT_FAILURE);
+	}
 }
 
 /* ------------------------------------------------------------------ */
 /* Competitors                                                        */
 /* ------------------------------------------------------------------ */
 
+#define MAX_COMPETITORS 2
+#define COMPETITOR_START_TIMEOUT_MS 2000
+
+struct competitor {
+	int lo, hi;
+	pid_t pid;
+	uint64_t initial_rounds;
+};
+
 struct shared {
-	volatile uint64_t rounds[8];
+	volatile uint64_t rounds[MAX_COMPETITORS];
 	volatile int stop;
 	/* the holder's: the carriers' pids, once every one is forked */
 	volatile pid_t carriers[KLET_MAX_VCPUS];
@@ -188,8 +202,8 @@ static pid_t spawn_holder(unsigned int nr_vcpus, const char *cmdline)
 	pid_t pid = fork();
 
 	if (pid < 0) {
-		say("fork failed: %s", strerror(errno));
-		exit(1);
+		say("fork holder failed: %s", strerror(errno));
+		return -1;
 	}
 	if (pid == 0) {
 		struct experiment_opts opt = {};
@@ -237,7 +251,7 @@ static uint64_t mix_round(uint64_t x)
 	return x;
 }
 
-static pid_t spawn_competitor(int slot, int count)
+static pid_t spawn_competitor(int slot, int lo, int hi)
 {
 	pid_t pid = fork();
 
@@ -245,11 +259,7 @@ static pid_t spawn_competitor(int slot, int count)
 		uint64_t x = 0x1234567 + slot;
 
 		join_group(CG_SIB);
-		// Keep both CPUs contended even if Linux migrates the carrier.
-		if (count == 2)
-			pin_to(slot, slot);
-		else
-			pin_to(0, 1);
+		pin_to(lo, hi);
 		while (!shm->stop) {
 			int i;
 
@@ -260,6 +270,13 @@ static pid_t spawn_competitor(int slot, int count)
 		_exit((int)(x & 1));
 	}
 	return pid;
+}
+
+static void stop_competitors(struct competitor *comp, int n)
+{
+	shm->stop = 1;
+	for (int i = 0; i < n; i++)
+		waitpid(comp[i].pid, NULL, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -394,7 +411,9 @@ static void native_pipe_wake(int same_cpu)
 int main(void)
 {
 	static char mode[32], cmdline[KLET_CMDLINE_MAX];
-	pid_t holder, comp[2] = { -1, -1 };
+	struct competitor comp[MAX_COMPETITORS];
+	int n = 0;
+	pid_t holder;
 	uint64_t t_start, sib_usec0 = 0;
 	int status, i, max_running = 0;
 	unsigned int nr_vcpus;
@@ -412,19 +431,50 @@ int main(void)
 	setup_cgroups();
 	pin_to(0, 1);
 
-	if (!strcmp(mode, "preempt") || !strcmp(mode, "fair")) {
-		int n = !strcmp(mode, "preempt") ? 2 : 1;
-
-		for (i = 0; i < n; i++)
-			comp[i] = spawn_competitor(i, n);
-		say("%d competitor(s) in %s on cpu 0-1", n, CG_SIB);
-		sib_usec0 = read_key(CG_SIB "/cpu.stat", "usage_usec ");
+	if (!strcmp(mode, "preempt")) {
+		// Keep both CPUs contended even if Linux migrates the carrier.
+		comp[n++] = (struct competitor){ .lo = 0, .hi = 0 };
+		comp[n++] = (struct competitor){ .lo = 1, .hi = 1 };
+	} else if (!strcmp(mode, "fair")) {
+		comp[n++] = (struct competitor){ .lo = 0, .hi = 1 };
 	}
 
+	for (i = 0; i < n; i++) {
+		comp[i].pid = spawn_competitor(i, comp[i].lo, comp[i].hi);
+		if (comp[i].pid < 0) {
+			say("fork competitor %d failed: %s", i,
+			    strerror(errno));
+			stop_competitors(comp, i);
+			return EXIT_FAILURE;
+		}
+	}
+
+	// The first batch proves the worker joined its group and set its affinity.
+	// Exclude all warm-up rounds from the measurement.
+	for (i = 0; i < n; i++) {
+		uint64_t deadline = now_ms() + COMPETITOR_START_TIMEOUT_MS;
+
+		while (!shm->rounds[i]) {
+			if ((uint64_t)now_ms() >= deadline) {
+				say("competitor %d did not start", i);
+				stop_competitors(comp, n);
+				return EXIT_FAILURE;
+			}
+			usleep(1000);
+		}
+	}
+	if (n)
+		sib_usec0 = read_key(CG_SIB "/cpu.stat", "usage_usec ");
+	for (i = 0; i < n; i++)
+		comp[i].initial_rounds = shm->rounds[i];
 	t_start = now_ms();
 	holder = spawn_holder(nr_vcpus, cmdline);
+	if (holder < 0) {
+		stop_competitors(comp, n);
+		return EXIT_FAILURE;
+	}
 
-	/* Watch how many of the sandbox's tasks Linux ever sees runnable at once. */
+	// Sample only the carrier PIDs published by the holder.
 	while (waitpid(holder, &status, WNOHANG) == 0) {
 		int r = count_running();
 
@@ -441,19 +491,17 @@ int main(void)
 	 */
 	{
 		uint64_t elapsed = now_ms() - t_start;
-		unsigned long long total = 0;
+		uint64_t rounds[MAX_COMPETITORS];
 		long sib_usec = -1, klet_usec = -1;
 
-		if (comp[0] > 0) {
+		if (n) {
+			for (i = 0; i < n; i++)
+				rounds[i] =
+					shm->rounds[i] - comp[i].initial_rounds;
 			sib_usec = read_key(CG_SIB "/cpu.stat", "usage_usec ");
 			klet_usec =
 				read_key(CG_KLET "/cpu.stat", "usage_usec ");
-			shm->stop = 1;
-			for (i = 0; i < 2; i++)
-				if (comp[i] > 0)
-					waitpid(comp[i], NULL, 0);
-			for (i = 0; i < 8; i++)
-				total += shm->rounds[i];
+			stop_competitors(comp, n);
 		}
 
 		i = module_references("endovisor");
@@ -466,19 +514,19 @@ int main(void)
 			say("the holder (pid %d) killed by signal %d", holder,
 			    WTERMSIG(status));
 
-		say("the host saw at most %d runnable task(s) of the sandbox at once",
-		    max_running);
+		say("sampled_runnable_carriers_max=%d", max_running);
 
-		if (comp[0] > 0) {
-			say("competitor rounds %llu over %llu ms", total,
-			    (unsigned long long)elapsed);
+		if (n) {
+			for (i = 0; i < n; i++)
+				say("competitor %d cpus=%d-%d rounds=%llu", i,
+				    comp[i].lo, comp[i].hi,
+				    (unsigned long long)rounds[i]);
 			if (sib_usec >= 0 && (long)sib_usec0 >= 0)
 				say("SIB-USEC %ld elapsed_ms %llu",
 				    sib_usec - (long)sib_usec0,
 				    (unsigned long long)elapsed);
 			if (klet_usec >= 0)
 				say("KLET-USEC %ld", klet_usec);
-			shm->stop = 0;
 		}
 	}
 
