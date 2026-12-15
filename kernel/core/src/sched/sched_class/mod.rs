@@ -44,6 +44,14 @@ pub(crate) use self::{
 
 type SchedEntity = (Arc<Task>, Arc<Thread>);
 
+const IDLE_BALANCE_CPU_BUDGET: usize = 8;
+const IDLE_BALANCE_BUSY_CHARGE_FACTOR: u64 = 2;
+
+fn idle_balance_credit_limit_clocks() -> u64 {
+    // Preserve locality through two base slices of transient idleness.
+    time::base_slice_clocks().saturating_mul(2)
+}
+
 pub(crate) fn init() {
     let scheduler = Box::leak(Box::new(ClassScheduler::new()));
 
@@ -82,6 +90,12 @@ struct PerCpuClassRqSet {
     fair: fair::FairClassRq,
     idle: idle::IdleClassRq,
     current: Option<(SchedEntity, CurrentRuntime)>,
+    /// Idle time credit, reduced twice as fast by active execution.
+    idle_balance_credit_clocks: u64,
+    balance_accounted_at_clocks: u64,
+    last_balance_cpu: CpuId,
+    next_balance_at_clocks: u64,
+    balance_interval_clocks: u64,
 }
 
 /// Stores the runtime information of the current task.
@@ -255,12 +269,47 @@ impl Scheduler for ClassScheduler {
     fn mut_local_rq_with(&self, f: &mut dyn FnMut(&mut dyn LocalRunQueue)) {
         let guard = disable_local();
         let mut lock = self.rqs[guard.current_cpu().as_usize()].lock();
-        f(&mut *lock)
+        f(&mut BalancingRunQueue {
+            scheduler: self,
+            cpu: guard.current_cpu(),
+            rq: &mut lock,
+        })
     }
 
     fn local_rq_with(&self, f: &mut dyn FnMut(&dyn LocalRunQueue)) {
         let guard = disable_local();
         f(&*self.rqs[guard.current_cpu().as_usize()].lock())
+    }
+}
+
+/// Keeps each OSTD scheduling transaction under the local runqueue lock.
+struct BalancingRunQueue<'a> {
+    scheduler: &'a ClassScheduler,
+    cpu: CpuId,
+    rq: &'a mut PerCpuClassRqSet,
+}
+
+impl LocalRunQueue for BalancingRunQueue<'_> {
+    fn current(&self) -> Option<&Arc<Task>> {
+        self.rq.current()
+    }
+
+    fn update_current(&mut self, flags: UpdateFlags) -> bool {
+        if self.rq.load_stats().is_idle {
+            self.scheduler.pull_fair_task(self.cpu, self.rq);
+        }
+        self.rq.update_current(flags)
+    }
+
+    fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
+        if self.rq.load_stats().is_idle {
+            self.scheduler.pull_fair_task(self.cpu, self.rq);
+        }
+        self.rq.try_pick_next()
+    }
+
+    fn dequeue_current(&mut self) -> Option<Arc<Task>> {
+        self.rq.dequeue_current()
     }
 }
 
@@ -273,11 +322,65 @@ impl ClassScheduler {
                 fair: fair::FairClassRq::new(cpu),
                 idle: idle::IdleClassRq::new(),
                 current: None,
+                idle_balance_credit_clocks: 0,
+                balance_accounted_at_clocks: sched_clock(),
+                last_balance_cpu: cpu,
+                next_balance_at_clocks: 0,
+                balance_interval_clocks: idle_balance_credit_limit_clocks(),
             })
         };
         ClassScheduler {
             rqs: all_cpus().map(class_rq).collect(),
             last_chosen_cpu: AtomicCpuId::default(),
+        }
+    }
+
+    /// Pulls one queued fair task before this CPU becomes idle.
+    fn pull_fair_task(&self, cpu: CpuId, local: &mut PerCpuClassRqSet) {
+        // Two base slices of idle credit absorb short timer sleeps. Charging
+        // active time at twice its duration still lets a lightly loaded waker
+        // accumulate credit even when its idle intervals are fragmented.
+        if local.load_stats().queue_len != 0 {
+            return;
+        }
+        let now_clocks = sched_clock();
+        local.account_balance_load_at(now_clocks);
+        if local.idle_balance_credit_clocks < idle_balance_credit_limit_clocks()
+            || now_clocks < local.next_balance_at_clocks
+        {
+            return;
+        }
+        local.idle_balance_credit_clocks = 0;
+        local.next_balance_at_clocks = now_clocks.saturating_add(local.balance_interval_clocks);
+        local.balance_interval_clocks = local
+            .balance_interval_clocks
+            .saturating_mul(2)
+            .min(time::min_period_clocks());
+        let affinity = CpuSet::new_full();
+        for candidate in Self::cycle_after(local.last_balance_cpu, &affinity)
+            .filter(|candidate| *candidate != cpu)
+            .take(IDLE_BALANCE_CPU_BUDGET)
+        {
+            local.last_balance_cpu = candidate;
+            // The local lock is already held. Never wait for a remote lock:
+            // another CPU can be trying the opposite pair at the same time.
+            let Some(mut remote) = self.rqs[candidate.as_usize()].try_lock() else {
+                continue;
+            };
+            let load = remote.load_stats();
+            if load.queue_len + u32::from(!load.is_idle) < 2 {
+                continue;
+            }
+            let Some(task) = remote.fair.take_for_migration(cpu, &local.fair) else {
+                continue;
+            };
+            let thread = task.as_thread().unwrap();
+            task.cpu().set_anyway(cpu);
+            thread.sched_attr().set_last_cpu(cpu);
+            local.fair.enqueue(task, Some(EnqueueFlags::Wake));
+            local.balance_interval_clocks = idle_balance_credit_limit_clocks();
+            local.next_balance_at_clocks = now_clocks.saturating_add(local.balance_interval_clocks);
+            break;
         }
     }
 
@@ -335,6 +438,21 @@ impl ClassScheduler {
 }
 
 impl PerCpuClassRqSet {
+    fn account_balance_load_at(&mut self, now_clocks: u64) {
+        let elapsed_clocks = now_clocks.saturating_sub(self.balance_accounted_at_clocks);
+        self.balance_accounted_at_clocks = now_clocks;
+        if self.load_stats().is_idle {
+            self.idle_balance_credit_clocks = self
+                .idle_balance_credit_clocks
+                .saturating_add(elapsed_clocks)
+                .min(idle_balance_credit_limit_clocks());
+        } else {
+            self.idle_balance_credit_clocks = self
+                .idle_balance_credit_clocks
+                .saturating_sub(elapsed_clocks.saturating_mul(IDLE_BALANCE_BUSY_CHARGE_FACTOR));
+        }
+    }
+
     fn pick_next_entity(&mut self) -> Option<SchedEntity> {
         (self.stop.pick_next())
             .or_else(|| self.real_time.pick_next())
@@ -374,7 +492,9 @@ impl LocalRunQueue for PerCpuClassRqSet {
         self.pick_next_entity().and_then(|next| {
             // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same
             // as the current task here.
-            if let Some((old, _)) = self.current.replace((next, CurrentRuntime::new())) {
+            let runtime = CurrentRuntime::new();
+            self.account_balance_load_at(runtime.start);
+            if let Some((old, _)) = self.current.replace((next, runtime)) {
                 self.enqueue_entity(old, None);
             }
             self.current.as_ref().map(|((task, _), _)| task)
@@ -395,6 +515,11 @@ impl LocalRunQueue for PerCpuClassRqSet {
         } else {
             (false, 4)
         };
+
+        let accounted_at = self.current.as_ref().map(|(_, runtime)| runtime.start);
+        if let Some(now) = accounted_at {
+            self.account_balance_load_at(now);
+        }
 
         if matches!(flags, UpdateFlags::Wait | UpdateFlags::Exit) {
             lookahead = 4;
@@ -439,5 +564,106 @@ impl SchedulerStats for ClassScheduler {
 impl Default for ClassScheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(ktest)]
+mod balance_tests {
+    use ostd::{cpu::num_cpus, prelude::ktest};
+
+    use super::*;
+    use crate::thread::kernel_thread::ThreadOptions;
+
+    fn running_task(rq: &mut PerCpuClassRqSet) {
+        let task = ThreadOptions::new(|| {}).build();
+        let thread = task.as_thread().unwrap().clone();
+        rq.current = Some(((task, thread), CurrentRuntime::new()));
+    }
+
+    #[ktest]
+    fn short_idle_intervals_do_not_accumulate_during_sustained_execution() {
+        let scheduler = ClassScheduler::new();
+        let mut rq = scheduler.rqs[0].lock();
+        let slice = time::base_slice_clocks();
+        rq.balance_accounted_at_clocks = 0;
+        rq.account_balance_load_at(slice * 3);
+        assert_eq!(rq.idle_balance_credit_clocks, slice * 2);
+        running_task(&mut rq);
+        rq.account_balance_load_at(slice * 6);
+        assert_eq!(rq.idle_balance_credit_clocks, 0);
+    }
+
+    #[ktest]
+    fn idle_cpu_pulls_a_queued_worker() {
+        if num_cpus() < 2 {
+            return;
+        }
+        let scheduler = ClassScheduler::new();
+        let (idle, busy) = (CpuId::new(0), CpuId::new(1));
+        let task = ThreadOptions::new(|| {}).build();
+        task.cpu().set_anyway(busy);
+        {
+            let mut donor = scheduler.rqs[busy.as_usize()].lock();
+            running_task(&mut donor);
+            donor.fair.enqueue(task.clone(), Some(EnqueueFlags::Spawn));
+        }
+        let mut local = scheduler.rqs[idle.as_usize()].lock();
+        local.idle_balance_credit_clocks = idle_balance_credit_limit_clocks();
+        scheduler.pull_fair_task(idle, &mut local);
+        assert_eq!(local.fair.len(), 1);
+        assert_eq!(scheduler.rqs[busy.as_usize()].lock().fair.len(), 0);
+        assert_eq!(task.cpu().get(), Some(idle));
+        assert_eq!(
+            task.as_thread().unwrap().sched_attr().last_cpu(),
+            Some(idle)
+        );
+    }
+
+    #[ktest]
+    fn idle_balance_waits_until_its_next_attempt() {
+        if num_cpus() < 2 {
+            return;
+        }
+        let scheduler = ClassScheduler::new();
+        let (idle, busy) = (CpuId::new(0), CpuId::new(1));
+        let task = ThreadOptions::new(|| {}).build();
+        task.cpu().set_anyway(busy);
+        {
+            let mut donor = scheduler.rqs[busy.as_usize()].lock();
+            running_task(&mut donor);
+            donor.fair.enqueue(task.clone(), Some(EnqueueFlags::Spawn));
+        }
+        let mut local = scheduler.rqs[idle.as_usize()].lock();
+        local.idle_balance_credit_clocks = idle_balance_credit_limit_clocks();
+        local.next_balance_at_clocks = sched_clock().saturating_add(time::min_period_clocks());
+        scheduler.pull_fair_task(idle, &mut local);
+        assert_eq!(local.fair.len(), 0);
+        assert_eq!(task.cpu().get(), Some(busy));
+        local.next_balance_at_clocks = 0;
+        scheduler.pull_fair_task(idle, &mut local);
+        assert_eq!(local.fair.len(), 1);
+        assert_eq!(task.cpu().get(), Some(idle));
+    }
+
+    #[ktest]
+    fn idle_balance_keeps_affinity_restricted_tasks_on_their_cpu() {
+        if num_cpus() < 2 {
+            return;
+        }
+        let scheduler = ClassScheduler::new();
+        let (idle, busy) = (CpuId::new(0), CpuId::new(1));
+        let task = ThreadOptions::new(|| {}).cpu_affinity(busy.into()).build();
+        task.cpu().set_anyway(busy);
+        {
+            let mut donor = scheduler.rqs[busy.as_usize()].lock();
+            running_task(&mut donor);
+            donor.fair.enqueue(task.clone(), Some(EnqueueFlags::Spawn));
+        }
+        let mut local = scheduler.rqs[idle.as_usize()].lock();
+        local.idle_balance_credit_clocks = idle_balance_credit_limit_clocks();
+        scheduler.pull_fair_task(idle, &mut local);
+        assert_eq!(local.fair.len(), 0);
+        assert_eq!(scheduler.rqs[busy.as_usize()].lock().fair.len(), 1);
+        assert_eq!(task.cpu().get(), Some(busy));
     }
 }

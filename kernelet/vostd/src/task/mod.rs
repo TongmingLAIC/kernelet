@@ -84,6 +84,17 @@ impl Task {
         &self.ctx
     }
 
+    /// Returns whether a CPU still owns this task's execution context.
+    ///
+    /// A scheduler may briefly enqueue a task before its old CPU has finished
+    /// switching away. Queue migration must skip those tasks to avoid creating
+    /// a cycle of CPUs waiting for each other's execution contexts.
+    /// This is a snapshot, not a context reservation: the scheduler must also
+    /// hold the source runqueue lock while removing a runnable task.
+    pub fn is_running(&self) -> bool {
+        self.switched_to_cpu.load(Ordering::Acquire)
+    }
+
     /// Returns whether we need to yield execution to another task.
     pub fn need_yield() -> bool {
         preempt::cpu_local::need_preempt()
