@@ -2,7 +2,7 @@
 
 [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md) shows the view from above the framework: a kernel that allocates frames, maps pages and enters user mode. This chapter is the view from below: what is in the image file that the holder registered, and how the code in it talks to the host. Nothing in it runs yet; it is the shape that the next chapters fill in.
 
-The endovisor and vOSTD must agree on the image ABI version. Version 10 removes the host preemption offset, the host yield service and the shared fields used for cooperative scheduling. Rebuild the guest image and the module together. Registration rejects an incompatible version with `EPROTO`.
+The endovisor and vOSTD both use image ABI version 10. If the image declares a different version, registration fails with `EPROTO`.
 
 A kernelet image is two layers of code compiled into one file, held together by a third thing, an interface.
 
