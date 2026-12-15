@@ -5,7 +5,7 @@
  * KLET_CREATE is sandbox.c's), the carrier lifeline, the offsets for vCPU
  * lookup and the binary-format handler for carrier tasks.
  *
- * Also here are the memory test hooks, the preemption check, the refusal
+ * Also here are the memory test hooks, the refusal
  * to load on a kernel that emulates the vsyscall page, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
  * unloaded" and which the tests read: the watch timer's ticks and upcalls,
@@ -565,12 +565,6 @@ static int __init klet_init(void)
 {
 	int err;
 
-	// A carrier can run guest kernel code indefinitely without a host call.
-	if (!preempt_model_full()) {
-		pr_err("kernelet: the endovisor requires preempt=full\n");
-		return -EOPNOTSUPP;
-	}
-
 	/*
 	 * With vsyscall emulation, a tenant that jumps to the vsyscall page
 	 * faults, and Linux's fault handler runs gettimeofday, time or getcpu
@@ -648,8 +642,9 @@ static void __exit klet_exit(void)
 	if (atomic_read(&t->sweeps))
 		pr_info("kernelet: eviction: %d sweep(s), %d eviction(s)\n",
 			atomic_read(&t->sweeps), atomic_read(&t->n.evictions));
-	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s)\n",
-		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs));
+	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s), %d host reschedule(s) via stub\n",
+		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs),
+		atomic_read(&t->n.stub_rescheds));
 	pr_info("kernelet: kicks: %d IPI(s), %d requested firing(s): %d delivered an upcall, %d found user mode or a service, %d masked virtual interrupts\n",
 		atomic_read(&t->n.kick_ipis), atomic_read(&t->n.watch_fires),
 		atomic_read(&t->n.fires_redirected),

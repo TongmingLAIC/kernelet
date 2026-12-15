@@ -98,8 +98,8 @@ CONFIG_SECCOMP_FILTER=y
 # CONFIG_PREEMPT_NONE is not set
 # CONFIG_PREEMPT_VOLUNTARY is not set
 CONFIG_PREEMPT=y
-# The endovisor checks the active model at load time and requires full
-# preemption. The tests also boot unsupported modes to check rejection.
+# Exercise full, none and voluntary preemption on the same kernel.
+# The endovisor supplies a scheduling point under none and voluntary.
 CONFIG_PREEMPT_DYNAMIC=y
 
 # --- cgroups ------------------------------------------------------------

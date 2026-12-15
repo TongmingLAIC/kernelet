@@ -268,11 +268,25 @@ sched-fpu:
 	cp $(SERIAL) $(BUILD)/serial-sched-fpu.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-fpu
 
+# Run the same workload and checks in every Linux preemption model.
+# Check the active mode so a silently ignored boot parameter cannot pass.
+define run_preemption_modes
+	@set -e; for mode in none voluntary full; do \
+	  log=$(BUILD)/serial-$(1)-$$mode.log; \
+	  $(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=$$mode" \
+	    TIMEOUT=$(call boot_timeout,180) SERIAL=$$log; \
+	  grep -F "Dynamic Preempt: $$mode" $$log; \
+	  if [ "$$mode" = full ]; then count=0; else count='[1-9][0-9]*'; fi; \
+	  grep -E "watch timer: .* $$count host reschedule\(s\) via stub" $$log; \
+	  $(SUITE_MAKE) --no-print-directory $(2) SERIAL=$$log; \
+	done
+endef
+
 # 2. Guest guards and host preemption under CPU contention.
 sched-preempt:
-	$(SUITE_MAKE) sched-boot SCHED_MODE=preempt SCHED_RUNMODE=preempt
-	cp $(SERIAL) $(BUILD)/serial-sched-preempt.log
-	@$(SUITE_MAKE) --no-print-directory check-sched-preempt
+	$(SUITE_MAKE) KLET_KERNEL=schedk linux
+	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt stage-sched initramfs
+	$(call run_preemption_modes,sched-preempt,check-sched-preempt)
 
 # 3. Fair: the sandbox's share of the processors, with 1, 50 and 50+overstayer.
 sched-fair:
@@ -652,14 +666,7 @@ probe:
 yield:
 	$(SUITE_MAKE) KLET_KERNEL=yieldk linux
 	$(SUITE_MAKE) KLET_KERNEL=yieldk stage-yield initramfs
-	@set -e; for mode in none voluntary; do \
-	  log=$(BUILD)/serial-preempt-$$mode.log; \
-	  $(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=$$mode" SERIAL=$$log; \
-	  grep -F 'kernelet: the endovisor requires preempt=full' $$log; \
-	  if grep -qF 'kernelet: endovisor loaded' $$log; then exit 1; fi; \
-	done
-	$(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=full" TIMEOUT=$(call boot_timeout,180)
-	@$(SUITE_MAKE) --no-print-directory check-yield-log
+	$(call run_preemption_modes,yield,check-yield-log)
 
 # Everything the log must contain, and everything it must not.
 CHECK_BAD := 'BUG:' 'Oops' 'WARNING:' 'Call Trace' 'switching to a task already running'

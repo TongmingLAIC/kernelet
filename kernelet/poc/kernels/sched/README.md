@@ -11,7 +11,7 @@ sandbox's command line picks one with `mode=`:
 | mode | test | what it shows |
 |---|---|---|
 | `policy` | `make -C poc sched-policy` | the policy is obeyed and it preempts; the trace is checked against a reference model (`poc/tests/sched/sched-model.py`) |
-| `preempt` | `make -C poc sched-preempt` | Linux preempts a carrier under both guard types. Unmasked timer callbacks run under a spin lock while a guest peer waits for unlock. |
+| `preempt` | `make -C poc sched-preempt` | Under all three Linux preemption models, Linux schedules the carrier out under both guard types and inside an IRQ handler. Unmasked timer callbacks run under a spin lock while a guest peer waits for unlock. |
 | `fpu` | `make -C poc sched-fpu` | two tenant threads in two address spaces on one vCPU keep their floating-point registers across every switch |
 | `fair` | `make -C poc sched-fair` (measurement) | a sibling control group's share of the processors does not depend on how many tasks the sandbox runs |
 | `perf` | `make -C poc sched-perf` (measurement) | the cost of a kernelet task switch, a wake-up on the same and on the other vCPU, and a round trip between two tenant processes on one vCPU (timed in user mode, like the native one), beside native Linux's |

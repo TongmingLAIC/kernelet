@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // The watch timer delivers virtual interrupts and notices fatal signals
-// even when guest code makes no host calls. Linux schedules the carrier
-// independently. Its preempt notifier arms the timer on the destination CPU.
+// even when guest code makes no host calls. On Linux with none or voluntary
+// preemption it also supplies a host scheduling point on interrupt return.
+// A preempt notifier arms the timer on the destination CPU after migration.
 //
 // A remote kick requests an immediate firing because the IPI callback lacks
 // the interrupted registers. Preserve the periodic deadline so a kick neither
@@ -11,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/kernelet.h>
 #include <linux/percpu.h>
+#include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/smp.h>
@@ -62,6 +64,42 @@ static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 	return true;
 }
 
+// A fatal signal can arrive in guest code or while the yield stub is
+// waiting for Linux to schedule the carrier again.
+static bool klet_watch_fatal_signal(struct klet_carrier *c)
+{
+	if (!fatal_signal_pending(current))
+		return false;
+	c->evicted = true;
+	c->doomed = true;
+	c->killed_in = "kernelet code";
+	atomic_inc(&c->inst->n.kills_in_kernelet);
+	return true;
+}
+
+// The stub runs on the interrupted guest stack until it obtains this pointer.
+void *klet_yield_linux_sp(void)
+{
+	return klet_current_carrier()->linux_sp;
+}
+
+// Run on the parked Linux stack after hard IRQ exit. This is a host
+// scheduling point, so keep guest execution accounting active across it.
+// No guest service or upcall can overwrite yield_ip while we are in host text.
+unsigned long klet_yield_body(void)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	if (cond_resched())
+		atomic_inc(&c->inst->n.stub_rescheds);
+
+	// A stop or fatal signal may have arrived while the carrier was off CPU.
+	if (READ_ONCE(c->inst->dying) || READ_ONCE(c->inst->stopped) ||
+	    klet_watch_fatal_signal(c))
+		return 0;
+	return READ_ONCE(c->yield_ip);
+}
+
 static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 {
 	struct pt_regs *regs = get_irq_regs();
@@ -106,11 +144,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	 * in a service is left to klet_svc_body, one in user mode to Linux.
 	 */
 	if (regs && !user_mode(regs) && klet_in_image_text(inst, regs->ip) &&
-	    klet_in_kernelet(c) && fatal_signal_pending(current)) {
-		c->evicted = true;
-		c->doomed = true;
-		c->killed_in = "kernelet code";
-		atomic_inc(&inst->n.kills_in_kernelet);
+	    klet_in_kernelet(c) && klet_watch_fatal_signal(c)) {
 		regs->ip = (unsigned long)klet_exit_stub;
 		return HRTIMER_NORESTART;
 	}
@@ -135,7 +169,10 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	    !klet_in_kernelet(c)) {
 		if (!tick)
 			atomic_inc(&inst->n.fires_elsewhere);
-	} else if (klet_irq_off(c)) {
+		goto again;
+	}
+
+	if (klet_irq_off(c)) {
 		if (!tick)
 			atomic_inc(&inst->n.fires_masked);
 	} else {
@@ -143,6 +180,15 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 
 		if (redirected && !tick)
 			atomic_inc(&inst->n.fires_redirected);
+	}
+
+	// Under none and voluntary, returning to kernel code skips the
+	// scheduler. Insert a host scheduling point even if guest IRQs are
+	// masked. Save the selected continuation so an upcall still runs
+	// when Linux resumes the carrier.
+	if (need_resched() && !preempt_model_preemptible()) {
+		WRITE_ONCE(c->yield_ip, regs->ip);
+		regs->ip = (unsigned long)klet_yield_stub;
 	}
 
 again:

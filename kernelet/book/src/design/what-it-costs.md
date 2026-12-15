@@ -4,8 +4,6 @@ Every mechanism in this book has a price, and this chapter gives the handful of 
 
 **Measured on:** a Linux 6.12 guest under QEMU with KVM, two processors and 512 MiB, on a host with an Intel Xeon E3-1270 v6 processor whose cycle counter runs at 3.79 GHz, so one cycle is 0.26 ns. The host was shared with other work, which shows in the worst cases. Unless a row says otherwise, a figure is the median over five boots of each boot's own median over its samples; the last column is the worst 99th percentile any boot reported.
 
-These measurements predate the [independent scheduling of carriers and guest tasks](sharing-a-processor-politely.md). In particular, the service path measured here included work to maintain the old scheduling policy. Treat the numbers as historical measurements.
-
 ## The crossing
 
 The endovisor's stub times the crossing, an indirect function call plus [two stack switches](two-stacks.md#services-run-on-the-linux-stack), at every sandbox's start. It times it with interrupts off, in seven rounds of 2,000 calls of a service that does nothing, and keeps the cheapest round, since the machine beneath the guest can take the processor away in the middle of one; the line is in every `make -C poc hello` log, and these three rows come from the run shown in the [Hello World boot log](into-user-mode-and-back.md#hello-world).

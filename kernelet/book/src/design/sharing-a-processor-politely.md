@@ -1,10 +1,81 @@
 # Sharing a processor politely
 
-Suppose task A on vCPU 0 takes a spin lock. Task B is runnable on the same vCPU. A timer interrupt arrives just as a Linux process on the same physical CPU wakes up. Which of the three can run?
+This chapter resolves two conflicts between a kernelet and Linux over who holds a processor, and adds one backstop. Linux wants a processor back from a carrier whenever its own policy says so, because the sandbox's turn is over or a host task with a better claim woke up, but it cannot always take it. The watch timer gives the processor up on behalf of a kernelet that cannot give it up itself (Problem 1). A guest preemption guard keeps a task on its virtual CPU, but Linux may still take the processor from the lock holder (Problem 2). A last section shows how a waiting virtual CPU can help the lock holder run again.
 
-The timer handler can run because the lock disables guest preemption and leaves virtual interrupts enabled. The handler can request a switch to B, but B must wait until A releases the lock and the guest scheduler checks the request. Linux can run its own process at any point that host preemption is allowed, even halfway through the timer handler. When Linux schedules the carrier again, the same vCPU continues where it stopped.
+## Problem 1: a Linux that does not preempt kernel code
 
-## What each scheduler owns
+<div class="background">
+
+**Linux: preemption models.** Linux's *preemption models* differ in when a task that should give way does so. Linux decides *that* a task should give way by setting a flag on it, `need_resched`, which the scheduler does at a timer tick when the task's slice is used up, or when a task with a better claim wakes; the models differ in when the flag is acted on. A kernel is built with one of several models; one built with the full model and the option `PREEMPT_DYNAMIC`, as this book's is, can be switched at boot to `none`, `voluntary` or `full` with the parameter `preempt=`. Under *full* a task running kernel code can be rescheduled at almost any instruction, on return from an interrupt. Under *voluntary* and *none*, common on servers, a task in kernel mode keeps its processor until it sleeps, returns to user mode, or reaches one of the many places where Linux's own code calls [`cond_resched()`](https://elixir.bootlin.com/linux/v6.12/source/include/linux/sched.h#L2063), the voluntary preemption point.
+
+</div>
+
+Under `preempt=none`, a kernelet task that computes holds its processor for as long as it computes, against every other task that wants it, because kernelet code contains no call to `cond_resched()`: it cannot call Linux.
+
+The remedy is for the watch timer to do what a call to `cond_resched()` would: give the processor up on the kernelet's behalf when Linux wants it. Under `preempt=full`, Linux reschedules by itself on the way out of the interrupt.
+
+Under `none` and `voluntary`, the endovisor supplies a **yield stub** when Linux has set `need_resched`. The timer points the interrupted frame at the stub by rewriting the frame's instruction pointer, as it does for the upcall.
+
+The stub fits where the upcall does not. The upcall needs 32 KiB left on the stack, 16 KiB for its own frames and 16 KiB reserved for a Linux interrupt on the same stack. The stub needs a few dozen words, the slot it reserves, the sixteen words it pushes and one small C frame, and the reschedule itself runs on the Linux stack. Nothing checks for those few words; running out halts the host on a double fault, as chapter 9 explains.
+
+The watch callback does this after chapter 12's decision about the upcall. It saves the upcall's entry address if it redirected the frame, or the interrupted instruction otherwise. The stub can therefore run even when the kernelet masks virtual interrupts.
+
+*Simplified from `endovisor/watch.c`: `klet_watch_fn`.*
+
+```c
+	if (need_resched() && !preempt_model_preemptible()) {
+		WRITE_ONCE(c->yield_ip, regs->ip);
+		regs->ip = (unsigned long)klet_yield_stub;
+	}
+```
+
+The stub saves every register and the flags on the kernelet stack, as the upcall does, then hops to the Linux stack exactly like a service call and reschedules there:
+
+*Simplified from `endovisor/switch.S` and `endovisor/watch.c`: `klet_yield_stub`, `klet_yield_linux_sp`, `klet_yield_body`.*
+
+```asm
+klet_yield_stub:
+	leaq	-8(%rsp), %rsp    /* a slot for the return address; lea, not sub, which would change the flags */
+	pushfq
+	cld
+	pushq	%rax ... pushq %r15
+	movq	%rsp, %rbp
+	andq	$-16, %rsp
+	call	klet_yield_linux_sp
+	movq	%rax, %rsp
+	andq	$-16, %rsp
+	call	klet_yield_body   /* 0: the kernelet died meanwhile; else the ip to resume at */
+	movq	%rbp, %rsp
+	testq	%rax, %rax
+	jz	klet_exit_stub
+	movq	%rax, 128(%rsp)   /* into the slot */
+	popq	%r15 ... popq %rax
+	popfq
+	ret
+```
+
+```c
+unsigned long klet_yield_body(void)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	cond_resched();
+	if (READ_ONCE(c->inst->dying) || READ_ONCE(c->inst->stopped) ||
+	    klet_watch_fatal_signal(c))
+		return 0;
+	return READ_ONCE(c->yield_ip);
+}
+```
+
+The stub never returns into a kernelet that died while the carrier was away. On a stop or fatal signal, `klet_exit_stub` abandons the kernelet stack and returns to Linux. The timer checks for a reschedule every millisecond while the carrier runs kernelet code. Interrupt delays and time spent in Linux services can extend that interval.
+
+The test `make -C poc yield` shows the remedy working. The test kernel in `poc/kernels/yield/src/lib.rs` computes for seconds under a preemption guard. The test runs it under `none`, `voluntary` and `full`, with a competing host process pinned to the same processor. The competitor prints a progress line about every 250 ms. The test checks that the longest gap is under a second and that only the first two models use the stub.
+
+The test also checks that the interruptions lose no register. A checksum the kernel computes over a long run in ten live variables must equal a user-space reference in all three runs.
+
+## Problem 2: a lock holder loses its processor
+
+If Linux preempts a carrier while the kernelet task on it holds a spin lock, every other virtual CPU that wants that lock spins until Linux runs the first one again, which may be a whole time slice later. This is *lock-holder preemption*. The same delay can affect work waiting for a virtual interrupt handler that Linux has preempted.
 
 Linux schedules one carrier per vCPU. The guest scheduler chooses which guest task runs on that vCPU. Keeping a task on a vCPU is enough to protect a guest CPU-local reference against task migration. It does not require keeping that vCPU on a physical CPU.
 
@@ -15,33 +86,42 @@ Linux schedules one carrier per vCPU. The guest scheduler chooses which guest ta
 | Local virtual IRQs masked, with or without a preemption guard | No | No | Yes |
 | Inside a virtual IRQ handler | No nested handler | No | Yes |
 
-The table assumes a valid guest stack and a host context where Linux permits preemption. A host service follows Linux's own locking and interrupt rules. A guest lock shared with an interrupt handler must mask local virtual IRQs, or the handler could spin waiting for the interrupted task to release the lock.
+Here “Yes” in the last column means the guest places no restriction on Linux. Under `none` and `voluntary` the stub in Problem 1 supplies the scheduling point. A guest lock or IRQ mask cannot prevent the host from running another tenant, even if the kernelet loops forever.
 
-This division gives the guest the same scheduling boundary as a virtual machine. Entering and leaving a guest critical section changes only guest state. The guest neither updates a Linux preemption counter nor calls a host service on unlock. Even an indefinitely long guest critical section cannot claim a physical CPU by keeping a guard alive. The tradeoff is that the guest cannot bound lock hold time or interrupt latency in wall-clock time.
+`make -C poc sched-preempt` queues a peer on the lock holder's vCPU and runs one Linux competitor on each CPU. It checks that Linux takes the carrier off CPU with virtual IRQs masked, inside a deliberately long timer callback and while only the lock is held. The guest peer waits for a scheduling point after unlock.
 
-## Why the host needs full preemption
+## The backstop: do not spin on an absent lock holder
 
-A carrier is a Linux task. A tenant application runs in user mode. When it makes a system call, Linux enters kernel mode and the carrier hook switches to a kernelet stack to run the guest kernel. Changing the stack leaves the processor in kernel mode. Linux sees the same task executing kernel code until the return to user mode, even if the guest changes tasks many times in between.
+A spin lock that keeps failing may be waiting for a lock holder that is off its processor: after Linux preempts its carrier, or while the lock holder's carrier is in a service it called under the lock, asleep or preempted. After a thousand failed attempts the lock says so with the service `vcpu_on_spin`, and keeps spinning.
 
 <div class="background">
 
-**Linux: preemption models.** A scheduler tick or a wake-up can set Linux's reschedule flag. On the project's Linux 6.12 kernel, `preempt=full` lets Linux act on that flag on return from an interrupt that interrupted preemptible kernel code. Under `none` and `voluntary`, kernel code can keep running until it blocks, reaches a suitable scheduling point or returns to user mode. The voluntary model adds scheduling points in Linux code. A kernel built with `CONFIG_PREEMPT_DYNAMIC` can select its model at boot.
+**Linux: `yield_to()`.** [`yield_to()`](https://elixir.bootlin.com/linux/v6.12/source/kernel/sched/syscalls.c#L1468) asks the scheduler to run a named runnable task next in place of the caller, a hint the scheduler may decline. With the scheduler's default features it pushes the caller's deadline back, if other tasks share its run queue, and reschedules; it does not make Linux pick the named task. Its second argument says whether to reschedule the named task's processor as well; KVM passes true. So with the argument false, the call only gives up the caller's own turn.
 
 </div>
 
-Consider a guest system call that loops forever, calls no host service and never returns to user mode. A Linux timer interrupt still runs under all three models. With `none` or `voluntary`, interrupt return can take the processor straight back to the same loop indefinitely. Switching between two guest tasks would still leave the carrier running. Full kernel preemption lets Linux switch the carrier out on interrupt return.
+The endovisor answers the hint with a directed yield in the shape of KVM's, kept cheap. It applies a limit of one call per jiffy, Linux's own scheduler tick (4 ms in this build, HZ=250), per virtual CPU. It picks the first sibling carrier of the same sandbox that is runnable but not running and passes it to `yield_to()` with the second argument false.
 
-The endovisor checks `preempt_model_full()` at module initialization and refuses to load with `EOPNOTSUPP` if the check fails. The supplied Linux configuration defaults to full preemption. Keep that model active for the lifetime of the module. The check runs at load time and cannot prevent an administrator from changing the model later on a kernel that allows runtime changes.
+*Simplified from `vostd/src/sync/spin.rs`: `acquire_lock`.*
 
-## When the lock holder is off CPU
+```rust
+fn acquire_lock(&self) {
+    let mut spins: u32 = 0;
+    while !self.try_acquire_lock() {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins == SPINS_BEFORE_ON_SPIN {       // 1000
+            spins = 0;
+            crate::vcpu::on_spin();              // "my lock holder may not be running"
+        }
+    }
+}
+```
 
-Now suppose a task on **another** vCPU tries to take A's lock while Linux has scheduled A's carrier out. Every failed spin consumes processor time without bringing the unlock any closer. The same delay can affect work waiting for an interrupted virtual IRQ handler. A guard guarantees guest scheduling semantics, not a deadline for either operation.
+The lock is correct without the service: whether or not the endovisor finds a sibling to run, the loop goes on trying. A lock holder asleep in a service is not runnable, so for it the hint finds nothing.
 
-The spin lock has a slow path for this case. After 1,000 unsuccessful spin iterations, vOSTD calls `vcpu_on_spin`. At most once per Linux jiffy per calling vCPU, the endovisor looks for a runnable sibling carrier that is off CPU and calls Linux's `yield_to()` for it. The candidate might hold the lock. The endovisor does not track ownership, Linux may decline the hint, and the lock must work in either case. No part of the host's preemption decision depends on the guest's guard count.
+<div class="recap">
 
-The carrier's Linux preemption notifier accounts for time spent off CPU while running guest kernel code in `stolen_ns`. On switch-in it also arms the watch timer on the destination processor. This lets the guest measure an interruption and receive future ticks even after migration. It gives the carrier no scheduling preference.
+**Recap.** On a Linux that does not preempt kernel code, the watch timer gives the processor up for a carrier that Linux wants, through a yield stub that saves everything, reschedules on the Linux stack, and resumes the kernelet exactly where it was. A guest preemption guard delays a guest task switch. Linux can still preempt the carrier. A waiter that spins too long tells the endovisor, which can ask Linux to run a sibling with `yield_to`.
 
-## Checking the boundary
-
-- `make -C poc sched-preempt` queues a peer on the lock holder's vCPU and runs Linux competitors. It checks that Linux takes the carrier off CPU both with virtual IRQs masked and with only the lock held. Timer callbacks wait for unmasking, then run inside the lock. A deliberately long callback checks that Linux can also preempt the handler. The peer runs at a guest scheduling point after unlock.
-- `make -C poc yield` boots the same host kernel with each preemption model. It checks rejection of `none` and `voluntary`. Under `full`, a long computation under a guest guard shares a CPU with a Linux process that computes the same checksum. The test checks progress, off-CPU time and the result of the computation.
+</div>

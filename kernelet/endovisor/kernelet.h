@@ -364,6 +364,8 @@ struct klet_carrier {
 	void *stack;
 	void *coro_sp;
 	void *linux_sp;
+	// Guest instruction or virtual IRQ entry to resume after a host yield.
+	unsigned long yield_ip;
 	u64 run_ret;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
@@ -438,6 +440,7 @@ struct klet_carrier {
 struct klet_counters {
 	atomic_t evictions;
 	atomic_t ticks;
+	atomic_t stub_rescheds;
 	atomic_t watch_fires; /* requested firings of the watch timer (kicks) */
 	atomic_t kick_ipis; /* kick IPIs that found their carrier running */
 	atomic_t fires_redirected; /* requested firings that delivered an upcall */
@@ -744,6 +747,11 @@ void klet_coro_trampoline(void);
 void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);
 void klet_exit_stub(void);
+void klet_yield_stub(void);
+
+// Called by `klet_yield_stub` on the guest and Linux stacks respectively.
+void *klet_yield_linux_sp(void);
+unsigned long klet_yield_body(void);
 
 /* carrier.c */
 void klet_svc_body(struct klet_svc_args *args);
