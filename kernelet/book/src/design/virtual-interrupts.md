@@ -90,9 +90,9 @@ The excerpt shows virtual IRQ delivery. The same callback can also [insert a hos
 
 The callback's two tests keep it from redirecting anything but kernelet code. `klet_in_image_text` asks whether the interrupted instruction lies in the kernelet image's code; Linux's code and the endovisor's never do. `klet_in_kernelet` asks whether the carrier is running kernelet code and not a service: state `RUNNING`, depth 0, not asleep in `vcpu_idle`, and not *evicted*, that is, not already being forced out of kernelet code by the endovisor, as happens when the sandbox is being stopped. A carrier inside a service call is never redirected, because it may hold Linux's locks.
 
-`klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It flags the carrier (chapter 8) if it is in user mode, so that it comes back through the resume hook and `user_run` returns 2.
+`klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It flags the carrier if it is in state `KLET_USER`, so that the resume hook checks for pending events. The return value of `user_run` depends on whether the tenant has entered user mode.
 
-When the carrier is in kernelet code with virtual IRQs enabled, the endovisor delivers at once, as a machine would, by changing one saved register:
+When the carrier is in kernelet code with virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
 
 *Simplified from `endovisor/watch.c`: `klet_virq_redirect`.*
 
@@ -116,7 +116,7 @@ The redirect is refused when interrupts are masked or when the task's kernelet s
 
 ## The upcall
 
-When the timer interrupt returns, it lands not on the interrupted instruction but in the kernelet's **upcall** stub: the kernelet's own interrupt handler, which only a redirected interrupt enters.
+When the endovisor redirects a virtual interrupt, the carrier resumes kernelet code at the **upcall** stub. If Linux also wants the processor, the [host yield stub](sharing-a-processor-politely.md) can run first.
 
 The stub, in vOSTD's assembly, saves everything on the *current task's* kernelet stack, calls a Rust function, and returns to the interrupted instruction. It is assembly because it is entered between two arbitrary instructions and must put every general register and the flags back exactly.
 
@@ -130,6 +130,7 @@ The excerpt is in Intel syntax, destination first, as Rust's `global_asm!` has i
 klet_virq_entry:
     lea rsp, [rsp - 8]       ; a slot for the interrupted instruction pointer (lea, not sub: sub would change the flags)
     pushfq                   ; the flags, exactly as the interrupted code left them
+    cld                      ; Rust requires the direction flag clear
     push rax ... push r15    ; every general register but rsp
     mov rbp, rsp
     and rsp, -16             ; align for the call
@@ -147,7 +148,7 @@ extern "C" fn klet_virq_body() -> u64 {
     let ip = unsafe { read_volatile(rec.virq_ip.get()) } as usize;   // copied to this frame first: the record's field may be reused
     assert!(IMAGE_TEXT_LO <= ip && ip < IMAGE_TEXT_HI);   // never resume at an address the host made up
 
-    run_handlers(rec);                                   // TICK: the timer callbacks; KICK: a look at the run queue
+    run_handlers(rec, PrivilegeLevel::Kernel);
 
     unsafe { write_volatile(rec.irq_off.get(), 0) };     // unmask: what a machine's interrupt return would do
     crate::task::scheduler::might_preempt();
@@ -161,12 +162,23 @@ extern "C" fn klet_virq_body() -> u64 {
     ip as u64
 }
 
-fn run_handlers(rec: &VcpuRec) {
+fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 { break; }
-        if pending & VIRQ_TICK != 0 { crate::timer::call_timer_callback_functions(); }
-        if pending & VIRQ_CONSOLE != 0 { crate::console::notify_input(); }
+        if pending & VIRQ_TICK != 0 {
+            let user = rec.user_ticks.swap(0, Ordering::AcqRel);
+            let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
+            // Each batch runs the timer callbacks in its interrupted mode.
+            let deliver = |samples, mode| crate::irq::enter(|| {
+                crate::timer::call_timer_callback_functions(samples);
+                crate::irq::finish_tick();
+            }, mode);
+            if user != 0 { deliver(user, PrivilegeLevel::User); }
+            if kernel != 0 { deliver(kernel, PrivilegeLevel::Kernel); }
+            if user == 0 && kernel == 0 { deliver(0, interrupted); }
+        }
+        if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
         if pending & (VIRQ_KICK | VIRQ_LINES) != 0 { cpu_local::set_need_preempt(); }
     }
 }
@@ -192,7 +204,7 @@ So vOSTD flags that window and defers any preemption to its end. `open_resched_w
 
 Two separate fields in the record stand for the two ways a kernel defers work. As on a machine, masking interrupts holds off the handler, and a preemption guard holds off only the task switch.
 
-- `irq_off` is the virtual interrupt flag, inverted. vOSTD sets it where OSTD's interrupts-off guard, `irq::disable_local()`, would clear the processor's flag, and clears it when the guard drops; the endovisor sets it when it redirects into the upcall, and the upcall clears it at the end. While it is set, nothing is delivered.
+- `irq_off` is the virtual interrupt flag, inverted. vOSTD sets it where OSTD's interrupts-off guard, `irq::disable_local()`, would clear the processor's flag, and clears it when the guard drops; the endovisor sets it when it redirects into the upcall, and the upcall clears it at the end. While it is set, the endovisor cannot redirect another upcall.
 - The **guard count**, the low bits of `preempt_info`, is how many preemption guards are held, counting spin locks that disable preemption; a lock that disables interrupts sets `irq_off` instead. What a guard *means* is that no task switch happens on this virtual CPU while it is held. The upcall can still run, but `might_preempt` sees the guard count and returns.
 
 `irq_off` has two writers, both on the same virtual CPU. The endovisor writes a 1 only when it finds a 0, only from an interrupt on the carrier's own processor, so the two writers never run at once, and the upcall it diverts into always clears that 1 again before the interrupted code resumes.

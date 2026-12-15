@@ -76,7 +76,7 @@ struct klet_vcpu_rec {
 	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
-	u64 stolen_ns;          /* how long Linux kept this vCPU off a processor */
+	u64 stolen_ns;          /* time off CPU during kernelet execution */
 	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
 	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
 };
@@ -105,7 +105,7 @@ pub(crate) fn vrec() -> &'static VcpuRec {
 
 The two loads are right even if the carrier moves between them: whichever processor the carrier is on, `%gs` names that processor's block, the block's current task is this carrier, and this carrier's hooks lead to this virtual CPU's record.
 
-Everything OSTD keeps per CPU, such as the scheduler's run-queue locks and the timer callbacks, is in vOSTD an array with one slot per virtual CPU, indexed by the `vcpu_id` in the record. The one per-CPU word that must be updated with single instructions, OSTD's preemption word (a guard count and a *need-preempt* bit meaning "switch tasks at the next chance"), lives in the record itself, for a reason the next chapter gives.
+Everything OSTD keeps per CPU, such as the scheduler's run-queue locks and the timer callbacks, is in vOSTD an array with one slot per virtual CPU, indexed by the `vcpu_id` in the record. OSTD's preemption word (a guard count and a *need-preempt* bit meaning "switch tasks at the next chance") lives in the record itself, for a reason the next chapter gives.
 
 ## Starting, idling, kicking
 

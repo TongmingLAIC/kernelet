@@ -10,15 +10,15 @@ This chapter resolves two conflicts between a kernelet and Linux over who holds 
 
 </div>
 
-Under `preempt=none`, a kernelet task that computes holds its processor for as long as it computes, against every other task that wants it, because kernelet code contains no call to `cond_resched()`: it cannot call Linux.
+Under `preempt=none` or `preempt=voluntary`, returning from a timer interrupt can take a carrier straight back to a busy loop in the kernelet. The loop runs in Linux kernel mode and can continue indefinitely without reaching a Linux scheduling point.
 
 The remedy is for the watch timer to do what a call to `cond_resched()` would: give the processor up on the kernelet's behalf when Linux wants it. Under `preempt=full`, Linux reschedules by itself on the way out of the interrupt.
 
 Under `none` and `voluntary`, the endovisor supplies a **yield stub** when Linux has set `need_resched`. The timer points the interrupted frame at the stub by rewriting the frame's instruction pointer, as it does for the upcall.
 
-The stub fits where the upcall does not. The upcall needs 32 KiB left on the stack, 16 KiB for its own frames and 16 KiB reserved for a Linux interrupt on the same stack. The stub needs a few dozen words, the slot it reserves, the sixteen words it pushes and one small C frame, and the reschedule itself runs on the Linux stack. Nothing checks for those few words; running out halts the host on a double fault, as chapter 9 explains.
+The stub fits where the upcall does not. The upcall needs 32 KiB left on the stack, 16 KiB for its own frames and 16 KiB reserved for a Linux interrupt on the same stack. The stub needs a few dozen words, the slot it reserves, the sixteen words it pushes and one small C frame, and the reschedule itself runs on the Linux stack. Nothing checks for those few words; running out halts the host on a double fault, as [Two stacks](two-stacks.md#where-the-stacks-come-from) explains.
 
-The watch callback does this after chapter 12's decision about the upcall. It saves the upcall's entry address if it redirected the frame, or the interrupted instruction otherwise. The stub can therefore run even when the kernelet masks virtual interrupts.
+The watch callback does this after the [upcall decision](virtual-interrupts.md#the-upcall). It saves the upcall's entry address if it redirected the frame, or the interrupted instruction otherwise. The stub can therefore run even when the kernelet masks virtual interrupts.
 
 *Simplified from `endovisor/watch.c`: `klet_watch_fn`.*
 
