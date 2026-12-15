@@ -1,0 +1,22 @@
+{
+  "version": "6.16.0",
+  "kernel_release": "6.16.0-ga949a3a2e93b",
+  "arch": "x86_64",
+  "source": "https://raw.githubusercontent.com/asterinas/linux_binary_cache/8e6e8ad382aac7e605d7a058811d09bce478cd7d/6.16.0/vmlinuz",
+  "source_sha256": "1d3e8a88663bca07a62aa769559f49153ddbdda1062b0ce2c1dc9d77b06d24e7",
+  "build": "Prebuilt Asterinas benchmark kernel from /opt/linux_binary_cache/vmlinuz",
+  "linux_config_source": "https://raw.githubusercontent.com/asterinas/linux_binary_cache/8e6e8ad382aac7e605d7a058811d09bce478cd7d/6.16.0/.config",
+  "development_image": "asterinas/kernelet@sha256:b881a49eb97f35ec131caa80297fbb77c0c806db4880827ad4d725f96847c10c",
+  "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "kernelet_host": {
+    "revision": "171690eb83f9b774f873c513ab4cd1db015488ef",
+    "build": "make -C kernelet benchmark-linux-host",
+    "config": "kernelet.config",
+    "run": "https://github.com/TongmingLAIC/kernelet/actions/runs/49481165368/attempts/2"
+  },
+  "config_difference": {
+    "CONFIG_KERNELET": "Enabled on the Kernelet host by the carrier hooks patch",
+    "CONFIG_X86_VSYSCALL_EMULATION": "Disabled on the Kernelet host",
+    "toolchain": "The host records different Rust and pahole versions and capabilities. BTF is disabled in both kernels."
+  }
+}
