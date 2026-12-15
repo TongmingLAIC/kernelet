@@ -61,7 +61,7 @@ unsigned long klet_yield_body(void)
 
 	cond_resched();
 	if (READ_ONCE(c->inst->dying) || READ_ONCE(c->inst->stopped) ||
-	    klet_watch_fatal_signal(c))
+	    klet_evict_on_fatal_signal(c))
 		return 0;
 	return READ_ONCE(c->yield_ip);
 }

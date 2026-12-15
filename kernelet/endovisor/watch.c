@@ -64,9 +64,9 @@ static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 	return true;
 }
 
-// A fatal signal can arrive in guest code or while the yield stub is
-// waiting for Linux to schedule the carrier again.
-static bool klet_watch_fatal_signal(struct klet_carrier *c)
+// Return true if a pending fatal signal caused us to mark the carrier
+// for eviction and account for its termination in guest code.
+static bool klet_evict_on_fatal_signal(struct klet_carrier *c)
 {
 	if (!fatal_signal_pending(current))
 		return false;
@@ -95,7 +95,7 @@ unsigned long klet_yield_body(void)
 
 	// A stop or fatal signal may have arrived while the carrier was off CPU.
 	if (READ_ONCE(c->inst->dying) || READ_ONCE(c->inst->stopped) ||
-	    klet_watch_fatal_signal(c))
+	    klet_evict_on_fatal_signal(c))
 		return 0;
 	return READ_ONCE(c->yield_ip);
 }
@@ -144,7 +144,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	 * in a service is left to klet_svc_body, one in user mode to Linux.
 	 */
 	if (regs && !user_mode(regs) && klet_in_image_text(inst, regs->ip) &&
-	    klet_in_kernelet(c) && klet_watch_fatal_signal(c)) {
+	    klet_in_kernelet(c) && klet_evict_on_fatal_signal(c)) {
 		regs->ip = (unsigned long)klet_exit_stub;
 		return HRTIMER_NORESTART;
 	}
