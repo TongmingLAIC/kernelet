@@ -103,6 +103,10 @@ pub(crate) fn current_id() -> u32 {
 // just the lookup if interrupted before the final memory operation. The
 // arguments survive the upcall, and only scratch registers change before
 // the commit. Linux preemption needs no fixup because it preserves current.
+//
+// FIXME: Once both control words have fixed GS slots as proposed in #55,
+// remove this lookup and the restart in `klet_virq_body`. A single
+// GS-relative instruction selects the running vCPU and updates its count.
 global_asm!(
     ".pushsection .text.klet_vcpu_access, \"ax\", @progbits",
     ".globl klet_vcpu_access",
