@@ -30,6 +30,7 @@
     - [2026-10-31 Reduce syscall overhead](design/proposals/2026-10-31-reduce-syscall-overhead.md)
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
+    - [2026-12-15 Keep vCPU-local state in carrier memory](design/proposals/2026-12-15-keep-vcpu-local-state-in-carrier-memory.md)
 
 # Endovisor
 
