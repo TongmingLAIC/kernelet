@@ -7,10 +7,7 @@
 
 use core::arch::asm;
 
-use crate::{abi::VcpuRec, vcpu};
-
-const PREEMPT: usize = core::mem::offset_of!(VcpuRec, preempt_info);
-const IRQ_OFF: usize = core::mem::offset_of!(VcpuRec, irq_off);
+use crate::vcpu::{self, ControlField};
 
 const NEED_PREEMPT_MASK: u32 = 1 << 31;
 const GUARD_COUNT_MASK: u32 = (1 << 31) - 1;
@@ -20,11 +17,7 @@ pub(crate) const PREEMPT_INFO_INIT: u32 = NEED_PREEMPT_MASK;
 
 #[inline(always)]
 fn load() -> u32 {
-    if !vcpu::is_up() {
-        return PREEMPT_INFO_INIT;
-    }
-    // SAFETY: PREEMPT names the running vCPU's aligned guest preemption word.
-    unsafe { vcpu::access_control(PREEMPT, false) }
+    vcpu::read_control(ControlField::Preempt).unwrap_or(PREEMPT_INFO_INIT)
 }
 
 macro_rules! one_instruction_rmw {
@@ -54,11 +47,7 @@ one_instruction_rmw!(bitor_assign, "or");
 /// Whether this vCPU's interrupts are masked.
 #[inline(always)]
 pub(crate) fn irq_is_off() -> bool {
-    if !vcpu::is_up() {
-        return false;
-    }
-    // SAFETY: IRQ_OFF names the running vCPU's aligned interrupt mask.
-    unsafe { vcpu::access_control(IRQ_OFF, false) != 0 }
+    vcpu::read_control(ControlField::IrqOff).unwrap_or(0) != 0
 }
 
 /// Clears the mask while the current vCPU is pinned by that mask.
@@ -96,10 +85,8 @@ pub(crate) fn get_guard_count() -> u32 {
 /// Takes a preemption guard.
 #[inline(always)]
 pub(crate) fn inc_guard_count() {
-    if vcpu::is_up() {
-        // SAFETY: PREEMPT names this vCPU's guard count.
-        unsafe { vcpu::access_control(PREEMPT, true) };
-    }
+    // SAFETY: The guard releases the pin on the same vCPU.
+    unsafe { vcpu::increment_control(ControlField::Preempt) };
 }
 
 /// Dropping a guard leaves any reschedule request for the next guest
@@ -113,10 +100,8 @@ pub(crate) fn dec_guard_count() {
 /// Masks this vCPU's interrupts. Called only when they were unmasked.
 #[inline(always)]
 pub(crate) fn irq_mask() {
-    if vcpu::is_up() {
-        // SAFETY: IRQ_OFF names the clear virtual interrupt flag.
-        unsafe { vcpu::access_control(IRQ_OFF, true) };
-    }
+    // SAFETY: The caller masks an enabled vCPU until its matching unmask.
+    unsafe { vcpu::increment_control(ControlField::IrqOff) };
 }
 
 /// Masks only the local copy or dispatch operation. Restoring the flag

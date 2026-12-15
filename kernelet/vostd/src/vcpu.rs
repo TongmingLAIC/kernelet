@@ -109,7 +109,9 @@ pub(crate) fn current_id() -> u32 {
 // GS-relative instruction selects the running vCPU and updates its count.
 global_asm!(
     ".pushsection .text.klet_vcpu_access, \"ax\", @progbits",
-    ".globl klet_vcpu_access",
+    ".code64",
+    "",
+    ".global klet_vcpu_access",
     ".type klet_vcpu_access, @function",
     "klet_vcpu_access:",
     "  mov r8, gs:[rdi]",
@@ -121,35 +123,67 @@ global_asm!(
     "3:",
     "  inc dword ptr [r8 + rdx]",
     "2:",
-    ".globl klet_vcpu_access_end",
+    ".global klet_vcpu_access_end",
     "klet_vcpu_access_end:",
     "  ret",
     ".size klet_vcpu_access, .-klet_vcpu_access",
     ".popsection",
 );
 
+/// The two aligned control words that can be accessed before acquiring a pin.
+#[repr(usize)]
+pub(crate) enum ControlField {
+    Preempt = core::mem::offset_of!(VcpuRec, preempt_info),
+    IrqOff = core::mem::offset_of!(VcpuRec, irq_off),
+}
+
+impl ControlField {
+    #[inline(always)]
+    fn offset(self) -> usize {
+        HOOKS_VREC_OFF.load(Ordering::Relaxed) + self as usize
+    }
+}
+
 extern "C" {
+    /// # Safety
+    ///
+    /// The caller must be on an attached carrier and have acquired the host
+    /// offsets published by `init_host_offsets`. `field` must select an aligned
+    /// control word relative to the hooks. Incrementing `irq_off` requires a
+    /// clear mask. The return value is meaningful only for reads.
     fn klet_vcpu_access(current: usize, hooks: usize, field: usize, increment: bool) -> u32;
     static klet_vcpu_access_end: u8;
 }
 
-/// Reads a control word or increments it to acquire a guest pin.
+/// Reads a control word, or returns `None` before boot publishes the offsets.
+#[inline(always)]
+pub(crate) fn read_control(field: ControlField) -> Option<u32> {
+    let current = GS_CURRENT_TASK.load(Ordering::Acquire);
+    if current == 0 {
+        return None;
+    }
+    let hooks = TASK_HOOKS_OFF.load(Ordering::Relaxed);
+    // SAFETY: Guest code runs on an attached carrier. The acquire above
+    // pairs with offset publication and ControlField selects a valid word.
+    Some(unsafe { klet_vcpu_access(current, hooks, field.offset(), false) })
+}
+
+/// Acquires a guest pin once the vCPU record is available.
 ///
 /// # Safety
 ///
-/// `field` must name an aligned guest control word in `VcpuRec`. Incrementing
-/// the mask requires it to be clear. Ignore the return value on increment.
-#[inline]
-pub(crate) unsafe fn access_control(field: usize, increment: bool) -> u32 {
-    // SAFETY: Boot published the offsets before enabling virtual interrupts.
-    unsafe {
-        klet_vcpu_access(
-            GS_CURRENT_TASK.load(Ordering::Relaxed),
-            TASK_HOOKS_OFF.load(Ordering::Relaxed),
-            HOOKS_VREC_OFF.load(Ordering::Relaxed) + field,
-            increment,
-        )
+/// The caller must balance the pin on this vCPU. For `IrqOff` the mask
+/// must be clear before the increment.
+#[inline(always)]
+pub(crate) unsafe fn increment_control(field: ControlField) {
+    let current = GS_CURRENT_TASK.load(Ordering::Acquire);
+    if current == 0 {
+        return;
     }
+    let hooks = TASK_HOOKS_OFF.load(Ordering::Relaxed);
+    // SAFETY: As in `read_control`. The caller ensures the IRQ mask is
+    // clear when acquiring it.
+    unsafe { klet_vcpu_access(current, hooks, field.offset(), true) };
 }
 
 // ---------------------------------------------------------------------------
