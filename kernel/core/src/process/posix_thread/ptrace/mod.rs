@@ -101,12 +101,15 @@ impl PosixThread {
     /// Stops this thread at a syscall-stop if requested by the tracer.
     ///
     /// Returns a [`PtraceStopResult`] indicating why this ptrace-stop ended.
+    #[inline]
     pub(crate) fn ptrace_may_stop_on_syscall(
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
     ) -> PtraceStopResult {
-        if let Some(status) = self.tracee_status.get() {
+        if let Some(status) = self.tracee_status.get()
+            && status.is_tracing_syscall.load(Ordering::Acquire)
+        {
             status.ptrace_may_stop_on_syscall(ctx, user_ctx)
         } else {
             PtraceStopResult::NotTraced(None)
@@ -370,6 +373,9 @@ impl PosixThread {
 
 pub(super) struct TraceeStatus {
     is_stopped: AtomicBool,
+    // Updated under the state lock before resuming the tracee. A negative
+    // check lets a continued or detached tracee skip the lock at both stops.
+    is_tracing_syscall: AtomicBool,
     state: Mutex<TraceeState>,
 }
 
@@ -377,6 +383,7 @@ impl TraceeStatus {
     pub(super) fn new() -> Self {
         Self {
             is_stopped: AtomicBool::new(false),
+            is_tracing_syscall: AtomicBool::new(false),
             state: Mutex::new(TraceeState::new()),
         }
     }
@@ -409,7 +416,7 @@ impl TraceeStatus {
                 arch_state.disable_single_step();
             }
         }
-        state.is_tracing_syscall = false;
+        self.is_tracing_syscall.store(false, Ordering::Release);
         detach_callback(&state);
         self.is_stopped.store(false, Ordering::Relaxed);
     }
@@ -473,6 +480,7 @@ impl TraceeStatus {
         );
     }
 
+    #[cold]
     fn ptrace_may_stop_on_syscall(
         &self,
         ctx: &Context,
@@ -483,7 +491,7 @@ impl TraceeStatus {
         let Some(tracer) = state.tracer() else {
             return PtraceStopResult::NotTraced(None);
         };
-        if !state.is_tracing_syscall {
+        if !self.is_tracing_syscall.load(Ordering::Relaxed) {
             return PtraceStopResult::NotTraced(None);
         }
 
@@ -548,7 +556,7 @@ impl TraceeStatus {
             {
                 state.arch_state = None;
             }
-            state.is_tracing_syscall = false;
+            self.is_tracing_syscall.store(false, Ordering::Release);
             self.is_stopped.store(false, Ordering::Relaxed);
             return PtraceStopResult::Interrupted;
         };
@@ -633,7 +641,10 @@ impl TraceeStatus {
             }
         }
 
-        state.is_tracing_syscall = matches!(request, PtraceContRequest::Syscall(_));
+        self.is_tracing_syscall.store(
+            matches!(request, PtraceContRequest::Syscall(_)),
+            Ordering::Release,
+        );
 
         self.is_stopped.store(false, Ordering::Relaxed);
 
@@ -770,8 +781,6 @@ struct TraceeState {
     event: Option<PtraceEvent>,
     /// The configured ptrace options.
     options: PtraceOptions,
-    /// Whether the tracee should stop at the next syscall enter or exit.
-    is_tracing_syscall: bool,
     /// Architecture-specific register state captured at the current ptrace-stop.
     #[cfg(target_arch = "x86_64")]
     arch_state: Option<arch_ptrace::PtraceState>,
@@ -784,7 +793,6 @@ impl TraceeState {
             signal: StopDeliverySignal::default(),
             event: None,
             options: PtraceOptions::empty(),
-            is_tracing_syscall: false,
             #[cfg(target_arch = "x86_64")]
             arch_state: None,
         }
