@@ -236,15 +236,16 @@ impl Drop for RestoreSigMaskGuard<'_> {
 fn dequeue_pending_signal(ctx: &Context) -> Option<(DequeuedSignal, SigAction)> {
     let posix_thread = ctx.posix_thread;
 
-    // Fast path: no pending signals at either the thread or process level.
-    if ctx.posix_thread.sig_queues().is_empty() && ctx.process.sig_queues().is_empty() {
+    let sig_mask = posix_thread.sig_mask();
+    if !posix_thread.sig_queues().has_unblocked(sig_mask)
+        && !ctx.process.sig_queues().has_unblocked(sig_mask)
+    {
         return None;
     }
 
     let sig_dispositions = ctx.process.sig_dispositions().lock();
     let sig_dispositions = sig_dispositions.lock();
 
-    let sig_mask = posix_thread.sig_mask();
     let (signal, sig_num, sig_action) = loop {
         let signal = ctx.dequeue_signal(&sig_mask)?;
         let sig_num = signal.num();
