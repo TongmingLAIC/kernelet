@@ -41,5 +41,5 @@ pub(crate) fn init(cmdline: &str, initramfs: Option<&'static [u8]>, args: &crate
 }
 
 mod early_cmdline;
-pub(crate) use early_cmdline::parse as parse_early_cmdline;
 pub use early_cmdline::EarlyCmdline;
+pub(crate) use early_cmdline::parse as parse_early_cmdline;
