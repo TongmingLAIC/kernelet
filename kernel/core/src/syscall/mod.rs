@@ -356,11 +356,6 @@ use dispatch_fn_inner;
 use impl_syscall_nums_and_dispatch_fn;
 use syscall_handler;
 
-struct SyscallArgument {
-    syscall_number: u64,
-    args: [u64; 6],
-}
-
 /// Syscall return
 #[derive(Clone, Copy, Debug)]
 enum SyscallReturn {
@@ -370,25 +365,9 @@ enum SyscallReturn {
     NoReturn,
 }
 
-impl SyscallArgument {
-    fn new_from_context(user_ctx: &UserContext) -> Self {
-        let syscall_number = user_ctx.syscall_num() as u64;
-        let args = user_ctx.syscall_args().map(|x| x as u64);
-        Self {
-            syscall_number,
-            args,
-        }
-    }
-}
-
-pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
-    let syscall_frame = SyscallArgument::new_from_context(user_ctx);
-    let syscall_return = arch::syscall_dispatch(
-        syscall_frame.syscall_number,
-        syscall_frame.args,
-        ctx,
-        user_ctx,
-    );
+pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext, number: usize) {
+    let args = user_ctx.syscall_args().map(|x| x as u64);
+    let syscall_return = arch::syscall_dispatch(number as u64, args, ctx, user_ctx);
 
     match syscall_return {
         Ok(return_value) => {
