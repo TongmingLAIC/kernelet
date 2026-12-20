@@ -75,7 +75,14 @@ pub(crate) fn unmask_without_delivery() {
 pub(crate) fn inc_irq_guard_count(rec: &VcpuRec) -> bool {
     // Never let a forgotten guard carry into the explicit mask bit.
     // A nonzero count already excludes intervening upcalls.
-    if irq::state(rec) & GUARD_COUNT_MASK == GUARD_COUNT_MASK {
+    let state = irq::state(rec);
+    if state == 0 {
+        // An upcall before the store restores the interrupted mask on
+        // return. No remote writer can acquire a guard for this carrier.
+        irq::replace(rec, 1);
+        return true;
+    }
+    if state & GUARD_COUNT_MASK == GUARD_COUNT_MASK {
         // Both the panic handler and a poweroff callback may take another guard.
         core::hint::cold_path();
         crate::power::stop(crate::power::ExitCode::Failure);
