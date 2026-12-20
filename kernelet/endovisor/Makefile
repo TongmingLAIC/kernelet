@@ -12,3 +12,10 @@ endovisor-y := main.o image.o sandbox.o agent_channel.o carrier.o space.o evict.
 # objtool does not understand a function that returns on a different stack
 # than it was called on.
 OBJECT_FILES_NON_STANDARD_switch.o := y
+
+# Generate offsets for the configured kernel, including the host-only
+# prefix before the guest-visible vCPU record.
+targets += switch-offsets.s switch-offsets.h
+$(obj)/switch.o: $(obj)/switch-offsets.h
+$(obj)/switch-offsets.h: $(obj)/switch-offsets.s FORCE
+	$(call filechk,offsets,__KLET_SWITCH_OFFSETS_H__)

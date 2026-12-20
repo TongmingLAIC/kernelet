@@ -17,8 +17,11 @@
 
 #include <linux/linkage.h>
 #include <asm/ibt.h>
+#include <asm/percpu.h>
 #include <asm/nospec-branch.h>
 #include <asm/unwind_hints.h>
+
+#include "switch-offsets.h"
 
 .macro SAVE_CALLEE
 	pushq	%rbp
@@ -66,10 +69,33 @@ SYM_FUNC_END(klet_resume_user)
 // vOSTD jumps here with RDI = context, RSI = continuation, RSP aligned to 16.
 // Only the call to the C helper uses a guest return address. It returns
 // before we leave the guest stack, even when an interrupt cancels entry.
-SYM_FUNC_START(klet_user_run)
+SYM_CODE_START(klet_user_run)
 	UNWIND_HINT_UNDEFINED
+	ENDBR
 	pushq	%rsi
 	SAVE_CALLEE
+	// Match klet_prepare_user(). Pair the state store with the pending
+	// check so the remote interrupt producer cannot miss this transition.
+	movq	PER_CPU_VAR(klet_current_vrec), %rax
+	cmpq	$0, KLET_REC_SLICE_DEADLINE(%rax)
+	jne	.Lslice
+	movq	%rdi, KLET_REC_CTX(%rax)
+	movl	$KLET_STATE_USER, KLET_REC_STATE(%rax)
+	lock addl $0, -4(%rsp)
+	cmpl	$0, KLET_REC_PENDING(%rax)
+	jne	.Lcancel
+	movq	%rsp, KLET_REC_CORO_SP(%rax)
+	movq	KLET_REC_LINUX_SP(%rax), %rsp
+.Lrestore:
+	RESTORE_CALLEE
+	UNWIND_HINT_FUNC
+	RET
+.Lcancel:
+	UNWIND_HINT_UNDEFINED
+	movl	$KLET_STATE_RUNNING, KLET_REC_STATE(%rax)
+	jmp	.Lpending
+.Lslice:
+	UNWIND_HINT_UNDEFINED
 	movq	%rsp, %rsi
 	subq	$8, %rsp
 	call	klet_prepare_user
@@ -77,14 +103,12 @@ SYM_FUNC_START(klet_user_run)
 	testq	%rax, %rax
 	jz	.Lpending
 	movq	%rax, %rsp
-	RESTORE_CALLEE
-	UNWIND_HINT_FUNC
-	RET
+	jmp	.Lrestore
 .Lpending:
 	UNWIND_HINT_UNDEFINED
-	movl	$3, %eax	// KLET_RUN_KERNEL_EVENT
+	movl	$KLET_PENDING_EVENT, %eax
 	jmp	.Lresume_guest
-SYM_FUNC_END(klet_user_run)
+SYM_CODE_END(klet_user_run)
 
 /*
  * The first thing a fresh coroutine executes. klet_carrier_new() plants this

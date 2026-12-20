@@ -16,29 +16,15 @@ vOSTD uses this distinction to charge timer ticks to the appropriate privilege l
 The endovisor reads and writes one `RawUserContext`.
 It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
 
-The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
+The guest jumps to `klet_user_run` with the context in RDI and a continuation address in RSI.
+The assembly saves the continuation and six callee-saved registers on the guest stack.
+It reads the current carrier's vCPU record from the per-CPU slot installed by the Linux scheduling notifier.
+Kbuild derives the field offsets from the configured C layout.
 
-*Simplified from `endovisor/carrier.c`, function `klet_prepare_user`.*
-
-```c
-void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
-{
-	struct klet_carrier *c = klet_current_carrier();
-
-	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
-		klet_svc_slice_yield(c->slice_id);
-	c->ctx = ctx;
-	WRITE_ONCE(c->state, KLET_USER);
-	smp_mb();
-	if (atomic_read(&c->vrec.pending)) {
-		WRITE_ONCE(c->state, KLET_RUNNING);
-		return NULL;
-	}
-
-	c->coro_sp = coro_sp;
-	return c->linux_sp;
-}
-```
+If a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime) is active, the assembly calls `klet_prepare_user` to give it back.
+Otherwise the assembly publishes the context and `KLET_USER` state directly.
+Both paths execute a full memory barrier before polling for incoming virtual interrupts.
+This ordering ensures either the carrier sees the pending bit or the sender sees the carrier leaving guest code.
 
 If an interrupt is pending, the assembly jumps straight back to the guest with reason 3. Otherwise it restores the Linux stack and returns to the hook that entered the guest. The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
 
