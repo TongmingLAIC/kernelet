@@ -325,30 +325,76 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
             pub(crate) const $name: u64 = $num;
         )*
 
-        // Then, define the dispatcher function
+        // Every registered syscall has the same ordinary POSIX wrapper ABI.
+        // A function table keeps argument promotion and cold error frames out
+        // of the dispatcher, including for syscalls with large stack frames.
+        #[inline(always)]
         pub(crate) fn syscall_dispatch(
             syscall_number: u64,
             args: [u64; 6],
             ctx: &crate::context::Context,
             user_ctx: &mut ostd::arch::cpu::context::UserContext,
         ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
-            match syscall_number {
+            type Handler = fn(
+                u64,
+                [u64; 6],
+                &crate::context::Context,
+                &mut ostd::arch::cpu::context::UserContext,
+            ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn>;
+
+            #[cold]
+            #[inline(never)]
+            fn unknown(
+                number: u64,
+                _args: [u64; 6],
+                _ctx: &crate::context::Context,
+                _user_ctx: &mut ostd::arch::cpu::context::UserContext,
+            ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
+                ostd::warn!("Unimplemented syscall number: {}", number);
+                Err($crate::errno!(ENOSYS, "syscall was unimplemented"))
+            }
+
+            const TABLE_LEN: usize = {
+                let mut length = 0;
                 $(
-                    $num => {
-                        $crate::syscall::log_syscall_entry!($name);
-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)
+                    if $num >= length {
+                        length = $num + 1;
                     }
                 )*
-                _ => {
-                    ostd::warn!("Unimplemented syscall number: {}", syscall_number);
-                    Err($crate::errno!(
-                        ENOSYS,
-                        "syscall was unimplemented"
-                    ))
-                }
+                length
+            };
+            static TABLE: [Handler; TABLE_LEN] = {
+                let mut table = [unknown as Handler; TABLE_LEN];
+                let mut occupied = [false; TABLE_LEN];
+                $(
+                    assert!(!occupied[$num], "duplicate syscall number");
+                    occupied[$num] = true;
+                    table[$num] = {
+                        #[inline(never)]
+                        fn invoke(
+                            _number: u64,
+                            _args: [u64; 6],
+                            ctx: &crate::context::Context,
+                            _user_ctx: &mut ostd::arch::cpu::context::UserContext,
+                        ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
+                            $crate::syscall::log_syscall_entry!($name);
+                            $crate::syscall::dispatch_fn_inner!(_args, ctx, _user_ctx, $handler $args)
+                        }
+                        invoke
+                    };
+                )*
+                table
+            };
+
+            // Check the original u64 before narrowing to a table index.
+            // Unknown numbers, including holes, retain their real number.
+            if syscall_number < TABLE_LEN as u64 {
+                TABLE[syscall_number as usize](syscall_number, args, ctx, user_ctx)
+            } else {
+                unknown(syscall_number, args, ctx, user_ctx)
             }
         }
-    }
+    };
 }
 
 // Export macros to sub-modules
