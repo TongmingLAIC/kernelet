@@ -394,6 +394,10 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         Ok(return_value) => {
             if let SyscallReturn::Return(return_value) = return_value {
                 user_ctx.set_syscall_ret(return_value as usize);
+            } else {
+                // rt_sigreturn restored an ordinary user register. Even if it
+                // contains -ERESTARTSYS, there is no syscall left to restart.
+                ctx.thread_local.set_orig_syscall_ret(None);
             }
         }
         Err(err) => {

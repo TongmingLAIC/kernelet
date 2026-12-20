@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 #include "../../common/test.h"
 
@@ -214,5 +216,38 @@ FN_TEST(regs_preserved_across_interrupts_and_signals)
 	TEST_SUCC(setitimer(ITIMER_REAL, &no_timer, NULL));
 	TEST_RES(nr_signals, _ret >= MIN_SIGNALS);
 	TEST_RES(nr_changed_regs(0), _ret == 0);
+}
+END_TEST()
+
+// This is the kernel's internal -ERESTARTSYS value. In a restored user
+// register it is ordinary data and must survive rt_sigreturn unchanged.
+#define RESTORED_RAX (-512L)
+
+static void edit_rax(int signo, siginfo_t *info, void *context)
+{
+	ucontext_t *uc = context;
+	uc->uc_mcontext.gregs[REG_RAX] = RESTORED_RAX;
+}
+
+static long signal_self(pid_t pid)
+{
+	long result;
+	asm volatile("syscall"
+		     : "=a"(result)
+		     : "a"(SYS_kill), "D"(pid), "S"(SIGUSR1)
+		     : "rcx", "r11", "memory", "cc");
+	return result;
+}
+
+FN_TEST(restore_restart_value)
+{
+	struct sigaction old,
+		action = { .sa_sigaction = edit_rax, .sa_flags = SA_SIGINFO };
+	TEST_SUCC(sigemptyset(&action.sa_mask));
+	TEST_SUCC(sigaction(SIGUSR1, &action, &old));
+
+	TEST_RES(signal_self(getpid()), _ret == RESTORED_RAX);
+
+	TEST_SUCC(sigaction(SIGUSR1, &old, NULL));
 }
 END_TEST()
