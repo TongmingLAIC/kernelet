@@ -51,17 +51,24 @@ SYM_FUNC_END(klet_switch)
 
 // The Linux call remains on the Linux stack until this hook exits.
 // The guest stack contains an explicit continuation, never a return address.
-SYM_FUNC_START(klet_resume_user)
+SYM_CODE_START(klet_resume_user)
+	UNWIND_HINT_FUNC
 	SAVE_CALLEE
 	movq	%rsp, (%rdi)
 	movq	%rsi, %rsp
 	UNWIND_HINT_UNDEFINED
 	movq	%rdx, %rax
 .Lresume_guest:
-	RESTORE_CALLEE
-	popq	%r11
+	movq	48(%rsp), %r11
+	movq	(%rsp), %r15
+	movq	8(%rsp), %r14
+	movq	16(%rsp), %r13
+	movq	24(%rsp), %r12
+	movq	32(%rsp), %rbx
+	movq	40(%rsp), %rbp
+	addq	$56, %rsp
 	JMP_NOSPEC r11
-SYM_FUNC_END(klet_resume_user)
+SYM_CODE_END(klet_resume_user)
 
 // vOSTD jumps here with RDI = context, RSI = continuation, RSP aligned to 16.
 // Only the call to the C helper uses a guest return address. It returns
