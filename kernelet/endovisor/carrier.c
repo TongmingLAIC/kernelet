@@ -819,39 +819,103 @@ klet_install_guest_tls(struct klet_carrier *c,
 	return true;
 }
 
-static __always_inline void
-klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
-			  const struct klet_syscall_tls *saved)
+static_assert(offsetof(struct pt_regs, r15) == 0);
+static_assert(offsetof(struct pt_regs, r14) == 8);
+static_assert(offsetof(struct pt_regs, r13) == 16);
+static_assert(offsetof(struct pt_regs, r12) == 24);
+static_assert(offsetof(struct pt_regs, bp) == 32);
+static_assert(offsetof(struct pt_regs, bx) == 40);
+static_assert(offsetof(struct pt_regs, r11) == 48);
+static_assert(offsetof(struct pt_regs, r10) == 56);
+static_assert(offsetof(struct pt_regs, r9) == 64);
+static_assert(offsetof(struct pt_regs, r8) == 72);
+static_assert(offsetof(struct pt_regs, ax) == 80);
+static_assert(offsetof(struct pt_regs, cx) == 88);
+static_assert(offsetof(struct pt_regs, dx) == 96);
+static_assert(offsetof(struct pt_regs, si) == 104);
+static_assert(offsetof(struct pt_regs, di) == 112);
+static_assert(offsetof(struct pt_regs, orig_ax) == 120);
+static_assert(offsetof(struct pt_regs, ip) == 128);
+static_assert(offsetof(struct pt_regs, cs) == 136);
+static_assert(offsetof(struct pt_regs, flags) == 144);
+static_assert(offsetof(struct pt_regs, sp) == 152);
+
+static __always_inline void klet_finish_user_regs(struct klet_carrier *c,
+						  struct pt_regs *regs)
 {
-	struct klet_user_ctx *x = c->ctx;
-
-	if (!klet_install_guest_tls(c, saved))
-		return;
-
-	regs->ax = x->rax;
-	regs->bx = x->rbx;
-	regs->cx = x->rcx;
-	regs->dx = x->rdx;
-	regs->si = x->rsi;
-	regs->di = x->rdi;
-	regs->bp = x->rbp;
-	regs->sp = x->rsp;
-	regs->r8 = x->r8;
-	regs->r9 = x->r9;
-	regs->r10 = x->r10;
-	regs->r11 = x->r11;
-	regs->r12 = x->r12;
-	regs->r13 = x->r13;
-	regs->r14 = x->r14;
-	regs->r15 = x->r15;
-	regs->ip = x->rip;
-	regs->flags = (x->rflags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
+	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
 		      X86_EFLAGS_FIXED;
 	regs->cs = __USER_CS;
 	regs->ss = __USER_DS;
 	/* Never let Linux's system-call restart logic fire on a carrier. */
 	regs->orig_ax = -1;
 	c->user_live = true;
+}
+
+static __always_inline void klet_copy_to_user_regs(struct klet_carrier *c,
+						   struct pt_regs *regs,
+						   bool can_borrow)
+{
+	struct klet_user_ctx *x = c->ctx;
+
+	regs->ax = x->rax;
+	if (!can_borrow || x->syscall_frame != (u64)regs) {
+		regs->bx = x->rbx;
+		regs->cx = x->rcx;
+		regs->dx = x->rdx;
+		regs->si = x->rsi;
+		regs->di = x->rdi;
+		regs->bp = x->rbp;
+		regs->r8 = x->r8;
+		regs->r9 = x->r9;
+		regs->r10 = x->r10;
+		regs->r11 = x->r11;
+		regs->r12 = x->r12;
+		regs->r13 = x->r13;
+		regs->r14 = x->r14;
+		regs->r15 = x->r15;
+		regs->sp = x->rsp;
+		regs->ip = x->rip;
+		regs->flags = x->rflags;
+	}
+	klet_finish_user_regs(c, regs);
+}
+
+static noinline void
+klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+			  const struct klet_syscall_tls *saved)
+{
+	if (!klet_install_guest_tls(c, saved))
+		return;
+	klet_copy_to_user_regs(c, regs,
+			       c->inst->kind->boot_requirements &
+				       KLET_BOOT_SYSCALL_FRAME);
+}
+
+static __always_inline void klet_copy_from_user_regs(struct klet_user_ctx *x,
+						     struct pt_regs *regs)
+{
+	x->rax = regs->orig_ax;
+	x->rbx = regs->bx;
+	x->rcx = regs->cx;
+	x->rdx = regs->dx;
+	x->rsi = regs->si;
+	x->rdi = regs->di;
+	x->rbp = regs->bp;
+	x->rsp = regs->sp;
+	x->r8 = regs->r8;
+	x->r9 = regs->r9;
+	x->r10 = regs->r10;
+	x->r11 = regs->r11;
+	x->r12 = regs->r12;
+	x->r13 = regs->r13;
+	x->r14 = regs->r14;
+	x->r15 = regs->r15;
+	x->rip = regs->ip;
+	x->rflags = regs->flags;
+	x->trap_num = 0;
+	x->error_code = 0;
+	x->fault_addr = 0;
 }
 
 static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
@@ -883,27 +947,20 @@ static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
 	}
 	write_pkru(c->host_pkru);
 	preempt_enable();
-	x->rax = regs->orig_ax;
-	x->rbx = regs->bx;
-	x->rcx = regs->cx;
-	x->rdx = regs->dx;
-	x->rsi = regs->si;
-	x->rdi = regs->di;
-	x->rbp = regs->bp;
-	x->rsp = regs->sp;
-	x->r8 = regs->r8;
-	x->r9 = regs->r9;
-	x->r10 = regs->r10;
-	x->r11 = regs->r11;
-	x->r12 = regs->r12;
-	x->r13 = regs->r13;
-	x->r14 = regs->r14;
-	x->r15 = regs->r15;
-	x->rip = regs->ip;
-	x->rflags = regs->flags;
-	x->trap_num = 0;
-	x->error_code = 0;
-	x->fault_addr = 0;
+	// Only a native syscall has a saved TLS slot. Interrupts and
+	// exceptions must replace any previous loan with a complete snapshot.
+	if (c->inst->kind->boot_requirements & KLET_BOOT_SYSCALL_FRAME) {
+		if (saved && !current->ptrace && c->user_live) {
+			x->syscall_frame = (u64)regs;
+			x->rax = regs->orig_ax;
+			x->trap_num = 0;
+			x->error_code = 0;
+			x->fault_addr = 0;
+			return;
+		}
+		x->syscall_frame = 0;
+	}
+	klet_copy_from_user_regs(x, regs);
 }
 
 /* Copies the user's registers out without treating this as a system call. */

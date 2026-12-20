@@ -52,6 +52,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_AGENT_XFER BIT(2)
 #define KLET_BOOT_FLUSH_CURRENT BIT(3)
 #define KLET_BOOT_IRQ_STACK BIT(4)
+#define KLET_BOOT_SYSCALL_FRAME BIT(6)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
 
@@ -164,6 +165,8 @@ struct klet_user_ctx {
 	u64 fs_base, gs_base;
 	u16 fsindex, gsindex;
 	u32 pkru;
+	// Linux frame lending the remaining general registers, if any.
+	u64 syscall_frame;
 };
 
 // Shared between the carrier and its guest virtual CPU.

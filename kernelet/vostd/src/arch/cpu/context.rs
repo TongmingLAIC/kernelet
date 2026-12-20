@@ -2,6 +2,10 @@
 
 //! CPU execution context control.
 
+use alloc::sync::Arc;
+
+use spin::Mutex;
+
 use crate::{
     abi::{KLET_RUN_EXCEPTION, KLET_RUN_KERNEL_EVENT, KLET_RUN_SYSCALL, KLET_RUN_USER_EVENT},
     arch::trap::RawUserContext,
@@ -83,12 +87,129 @@ impl GsBase {
 
 /// Userspace CPU context, including general-purpose registers and exception
 /// information.
-#[repr(C)]
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct UserContext {
+    frame: Option<Arc<Mutex<SyscallFrame>>>,
     user_context: RawUserContext,
     exception: Option<CpuException>,
     return_reason: u64,
+}
+
+// The prefix of Linux x86-64 pt_regs through SP. carrier.c checks each offset.
+// AX is private to the guest because Linux overwrites it on syscall entry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SyscallRegs {
+    r15: usize,
+    r14: usize,
+    r13: usize,
+    r12: usize,
+    rbp: usize,
+    rbx: usize,
+    r11: usize,
+    r10: usize,
+    r9: usize,
+    r8: usize,
+    _rax: usize,
+    rcx: usize,
+    rdx: usize,
+    rsi: usize,
+    rdi: usize,
+    _orig_ax: usize,
+    rip: usize,
+    _cs: usize,
+    rflags: usize,
+    rsp: usize,
+}
+
+impl SyscallRegs {
+    fn copy_to(&self, dst: &mut GeneralRegs) {
+        dst.r15 = self.r15;
+        dst.r14 = self.r14;
+        dst.r13 = self.r13;
+        dst.r12 = self.r12;
+        dst.rbp = self.rbp;
+        dst.rbx = self.rbx;
+        dst.r11 = self.r11;
+        dst.r10 = self.r10;
+        dst.r9 = self.r9;
+        dst.r8 = self.r8;
+        dst.rcx = self.rcx;
+        dst.rdx = self.rdx;
+        dst.rsi = self.rsi;
+        dst.rdi = self.rdi;
+        dst.rip = self.rip;
+        dst.rsp = self.rsp;
+        dst.rflags = self.rflags;
+    }
+}
+
+#[derive(Debug)]
+enum SyscallFrame {
+    Live(usize),
+    Saved(SyscallRegs),
+}
+
+impl SyscallFrame {
+    fn regs(&self) -> &SyscallRegs {
+        match self {
+            // SAFETY: The carrier lends its frame until the next user entry.
+            // A remote reader holds the same lock as the scheduler, which
+            // replaces Live with Saved before reusing the carrier stack.
+            Self::Live(addr) => unsafe { &*core::ptr::with_exposed_provenance(*addr) },
+            Self::Saved(regs) => regs,
+        }
+    }
+}
+
+crate::cpu_local_cell! {
+    // The slot owns one strong reference while this carrier lends its frame.
+    // Never register a pointer to UserContext itself. Safe callers can move
+    // it, replace it, clone it or send it to another task during a syscall.
+    // Only the scheduler and user entry change it, with virtual IRQs masked.
+    static ACTIVE_FRAME: usize = 0;
+}
+
+#[inline(never)]
+fn take_active_frame(guard: &DisabledLocalIrqGuard) -> Option<Arc<Mutex<SyscallFrame>>> {
+    let addr = ACTIVE_FRAME.load_with(guard);
+    if addr == 0 {
+        return None;
+    }
+    ACTIVE_FRAME.store_with(guard, 0);
+    // SAFETY: bind_frame transferred a strong reference with Arc::into_raw.
+    // Clearing the slot under the guard takes that reference exactly once.
+    Some(unsafe { Arc::from_raw(core::ptr::with_exposed_provenance(addr)) })
+}
+
+/// Detaches the outgoing thread before another thread can reuse its carrier.
+#[inline(never)]
+pub(crate) fn release_syscall_frame(guard: &DisabledLocalIrqGuard) {
+    if let Some(frame) = take_active_frame(guard) {
+        let mut frame = frame.lock();
+        *frame = SyscallFrame::Saved(*frame.regs());
+    }
+}
+
+impl core::fmt::Debug for UserContext {
+    fn fmt(&self, fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        fmt.debug_struct("UserContext")
+            .field("general", &self.general_regs())
+            .field("exception", &self.exception)
+            .field("return_reason", &self.return_reason)
+            .finish()
+    }
+}
+
+impl Clone for UserContext {
+    fn clone(&self) -> Self {
+        Self {
+            user_context: self.as_trap_frame(),
+            exception: self.exception,
+            return_reason: self.return_reason,
+            frame: None,
+        }
+    }
 }
 
 /// General registers.
@@ -255,23 +376,61 @@ impl core::ops::BitOr for PageFaultErrorCode {
 impl UserContext {
     /// Returns the saved user RFLAGS register.
     pub fn rflags(&self) -> usize {
-        self.user_context.general.rflags
+        self.general_regs().rflags
     }
 
     /// Replaces the user-modifiable RFLAGS bits in the saved context.
     pub fn set_rflags(&mut self, value: usize) {
-        self.user_context.general.rflags =
-            (self.rflags() & !USER_MODIFIABLE_RFLAGS) | (value & USER_MODIFIABLE_RFLAGS);
+        let regs = self.general_regs_mut();
+        regs.rflags = (regs.rflags & !USER_MODIFIABLE_RFLAGS) | (value & USER_MODIFIABLE_RFLAGS);
     }
 
-    /// Returns a reference to the general registers.
-    pub fn general_regs(&self) -> &GeneralRegs {
-        &self.user_context.general
+    /// Returns an independent snapshot, including any registers still in Linux.
+    pub fn general_regs(&self) -> GeneralRegs {
+        let mut regs = self.user_context.general;
+        if let Some(frame) = self.borrowed_frame() {
+            let _guard = crate::irq::disable_local();
+            frame.lock().regs().copy_to(&mut regs);
+        }
+        regs
     }
 
-    /// Returns a mutable reference to the general registers.
+    /// Detaches the context before exposing mutable registers.
     pub fn general_regs_mut(&mut self) -> &mut GeneralRegs {
+        if self.borrowed_frame().is_some() {
+            self.user_context.general = self.general_regs();
+            self.user_context.syscall_frame = 0;
+        }
         &mut self.user_context.general
+    }
+
+    fn borrowed_frame(&self) -> Option<&Arc<Mutex<SyscallFrame>>> {
+        self.frame
+            .as_ref()
+            .filter(|_| self.user_context.syscall_frame != 0)
+    }
+
+    // A saved frame can have the same pt_regs address after migration.
+    // Compare the live Arc identity, which the slot keeps allocated.
+    #[inline(always)]
+    fn is_current(&self) -> bool {
+        self.borrowed_frame()
+            .is_some_and(|frame| Arc::as_ptr(frame).addr() == ACTIVE_FRAME.load())
+    }
+
+    #[cold]
+    fn bind_frame(&mut self, guard: &DisabledLocalIrqGuard) {
+        // Reuse the allocation across blocking syscalls. A context moved
+        // independently of its task can still have a remote carrier owner.
+        let live = SyscallFrame::Live(self.user_context.syscall_frame);
+        if let Some(frame) = self.frame.as_mut().and_then(Arc::get_mut) {
+            *frame.get_mut() = live;
+        } else {
+            self.frame = Some(Arc::new(Mutex::new(live)));
+        }
+        debug_assert_eq!(ACTIVE_FRAME.load_with(guard), 0);
+        let frame = self.frame.as_ref().unwrap().clone();
+        ACTIVE_FRAME.store_with(guard, Arc::into_raw(frame).expose_provenance());
     }
 
     /// Takes the CPU exception out.
@@ -283,7 +442,12 @@ impl UserContext {
 impl UserContextApiInternal for UserContext {
     #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
-        self.user_context.general.rflags |= RFLAGS_IF;
+        let owns_frame = self.is_current();
+        let previous = self.user_context.syscall_frame;
+        if !owns_frame {
+            release_syscall_frame(guard);
+            self.general_regs_mut().rflags |= RFLAGS_IF;
+        }
         let fs = USER_FS.load_with(guard);
         let gs = USER_GS.load_with(guard);
         self.user_context.fs_base = fs.base;
@@ -291,6 +455,12 @@ impl UserContextApiInternal for UserContext {
         self.user_context.gs_base = gs.base;
         self.user_context.gsindex = gs.selector;
         self.return_reason = self.user_context.run();
+        if self.user_context.syscall_frame == 0 {
+            take_active_frame(guard);
+        } else if !owns_frame || previous != self.user_context.syscall_frame {
+            drop(take_active_frame(guard));
+            self.bind_frame(guard);
+        }
         USER_FS.store_with(
             guard,
             FsBase {
@@ -307,6 +477,7 @@ impl UserContextApiInternal for UserContext {
         );
     }
 
+    #[inline(always)]
     fn handle_trap<H: UserModeHooks>(
         &mut self,
         hooks: &H,
@@ -338,7 +509,11 @@ impl UserContextApiInternal for UserContext {
     }
 
     fn as_trap_frame(&self) -> RawUserContext {
-        self.user_context
+        RawUserContext {
+            general: self.general_regs(),
+            syscall_frame: 0,
+            ..self.user_context
+        }
     }
 }
 
@@ -360,35 +535,65 @@ impl UserContextApi for UserContext {
     }
 }
 
+macro_rules! read_reg {
+    ($ctx:ident, private_regs, $field:ident) => {
+        $ctx.private_regs().$field
+    };
+    ($ctx:ident, general_regs, $field:ident) => {{
+        if $ctx.is_current() {
+            // SAFETY: the local slot owns the frame. No scheduling
+            // operation occurs before this scalar has been copied.
+            let p =
+                core::ptr::with_exposed_provenance::<SyscallRegs>($ctx.user_context.syscall_frame);
+            return unsafe { (*p).$field };
+        }
+        $ctx.general_regs().$field
+    }};
+}
+
 macro_rules! cpu_context_impl_getter_setter {
-    ( $( [ $field: ident, $setter_name: ident] ),*) => {
+    ($read:ident, $write:ident, $( [ $field: ident, $setter_name: ident] ),*) => {
         impl UserContext {
             $(
                 #[doc = concat!("Gets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
                 pub fn $field(&self) -> usize {
-                    self.user_context.general.$field
+                    read_reg!(self, $read, $field)
                 }
 
                 #[doc = concat!("Sets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
                 pub fn $setter_name(&mut self, $field: usize) {
-                    self.user_context.general.$field = $field;
+                    self.$write().$field = $field;
                 }
             )*
         }
     };
 }
 
+impl UserContext {
+    fn private_regs(&self) -> &GeneralRegs {
+        &self.user_context.general
+    }
+
+    fn private_regs_mut(&mut self) -> &mut GeneralRegs {
+        &mut self.user_context.general
+    }
+}
+
+cpu_context_impl_getter_setter!(private_regs, private_regs_mut, [rax, set_rax]);
+
 cpu_context_impl_getter_setter!(
-    [rax, set_rax],
+    general_regs,
+    general_regs_mut,
+    [rsp, set_rsp],
+    [rip, set_rip],
     [rbx, set_rbx],
     [rcx, set_rcx],
     [rdx, set_rdx],
     [rsi, set_rsi],
     [rdi, set_rdi],
     [rbp, set_rbp],
-    [rsp, set_rsp],
     [r8, set_r8],
     [r9, set_r9],
     [r10, set_r10],
@@ -396,8 +601,7 @@ cpu_context_impl_getter_setter!(
     [r12, set_r12],
     [r13, set_r13],
     [r14, set_r14],
-    [r15, set_r15],
-    [rip, set_rip]
+    [r15, set_r15]
 );
 
 // ---------------------------------------------------------------------------

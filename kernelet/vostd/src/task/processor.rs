@@ -53,6 +53,7 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
 
     let irq_guard = crate::irq::disable_local();
 
+    crate::arch::cpu::context::release_syscall_frame(&irq_guard);
     before_switching_to(&next_task, &irq_guard);
 
     let next_task_ctx_ptr = next_task.ctx().get().cast_const();

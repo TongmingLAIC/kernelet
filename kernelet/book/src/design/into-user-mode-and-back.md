@@ -16,6 +16,8 @@ vOSTD uses this distinction to charge timer ticks to the appropriate privilege l
 The endovisor reads and writes one `RawUserContext`.
 It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
 
+Images that request `KLET_BOOT_SYSCALL_FRAME` append one pointer-sized field to this context.
+
 The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
 
 *Simplified from `endovisor/carrier.c`, function `klet_prepare_user`.*
@@ -44,7 +46,7 @@ If an interrupt is pending, the assembly jumps straight back to the guest with r
 
 ## Putting the registers where Linux will find them
 
-Whoever `klet_enter` returns into now has one job: copy the context into the carrier's `pt_regs`, so that when Linux returns to user mode, it returns to the tenant's program.
+The first entry and full snapshots copy the selected context into the carrier's `pt_regs` before Linux returns to the tenant.
 
 *Simplified from `endovisor/carrier.c`: `klet_install_user_context`.*
 
@@ -140,7 +142,17 @@ sequenceDiagram
     L->>U: return to user mode
 ```
 
-The task that returns to user mode can differ from the one that issued the syscall. The hook copies the incoming registers into the outgoing task's own context before the guest can schedule. On return it installs the selected task's context in the carrier's `pt_regs`. A blocked task therefore keeps its registers even if it resumes on a different carrier. The scheduler never needs a pointer into a Linux stack.
+The diagram shows the full-copy case. An untraced native syscall can instead keep the carrier's `pt_regs` as a read-only source for the general registers.
+AX stays private because Linux replaced it on entry. On return to the same frame, the carrier writes the result and applies its usual flags, segment and restart checks.
+An exception or interrupt supplies a full replacement snapshot. TLS and protection keys follow the same rules in both cases.
+
+The task and its vCPU each hold a reference to the frame state.
+Only the active owner reads individual registers directly.
+A remote reader takes the frame lock, and a clone gets an independent snapshot.
+Before switching tasks the scheduler masks virtual interrupts and replaces the borrowed frame with a saved copy under that lock.
+A blocked task can then resume on another carrier without following an address on the old stack.
+Mutable access first copies the registers into the task's own context and drops the loan.
+The frame state stays at a stable address even when the Rust context moves.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.

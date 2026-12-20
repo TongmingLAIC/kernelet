@@ -30,6 +30,7 @@ pub struct RawUserContext {
     pub(crate) fsindex: u16,
     pub(crate) gsindex: u16,
     pub(crate) pkru: u32,
+    pub(crate) syscall_frame: usize,
 }
 
 impl Default for RawUserContext {
@@ -46,6 +47,7 @@ impl Default for RawUserContext {
             // Match Linux at exec: allow key 0 and disable access to keys 1–15
             // so existing threads do not gain access to keys allocated later.
             pkru: 0x5555_5554,
+            syscall_frame: 0,
         }
     }
 }
