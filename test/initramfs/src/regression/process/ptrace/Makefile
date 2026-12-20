@@ -10,7 +10,8 @@ C_OBJS_FILTER += \
 	debuggee \
 	debugger \
 	read_write_regs \
-	regset
+	regset \
+	syscall_entry
 endif
 
 include ../../common/Makefile
