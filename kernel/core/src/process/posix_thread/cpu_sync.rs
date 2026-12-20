@@ -285,3 +285,24 @@ impl UserReg for ostd::arch::cpu::context::GsBase {
         self.load(guard)
     }
 }
+
+#[cfg(feature = "kernelet")]
+impl UserReg for ostd::arch::cpu::context::Pkru {
+    fn save_from_cpu(&mut self) {
+        let guard = ostd::irq::disable_local();
+        self.save(&guard);
+    }
+
+    fn save_from_cpu_with_irq_disabled(&mut self, guard: &DisabledLocalIrqGuard) {
+        self.save(guard);
+    }
+
+    fn restore_to_cpu(&self) {
+        let guard = ostd::irq::disable_local();
+        self.load(&guard);
+    }
+
+    fn restore_to_cpu_with_irq_disabled(&self, guard: &DisabledLocalIrqGuard) {
+        self.load(guard)
+    }
+}

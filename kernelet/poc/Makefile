@@ -233,6 +233,7 @@ stage-probe: endovisor-module image $(HOLDER) $(RUNTEST)
 SCHED_VCPUS   ?= 2
 SCHED_MODE    ?= policy
 SCHED_DUR     ?= 3000
+SCHED_REQUIRE_PKRU ?= 0
 SCHED_ARGS    ?=
 SCHED_RUNMODE ?= policy
 
@@ -360,6 +361,9 @@ check-sched-fpu:
 	for tid in 50 51; do \
 	  if ! grep -q "SCHED-FPU t$$tid .*FS/GS bases" $(SERIAL); then \
 	    echo "  BAD     t$$tid did not finish a register check"; rc=1; \
+	  fi; \
+	  if [ "$(SCHED_REQUIRE_PKRU)" = 1 ] && ! grep -qF "SCHED-FPU t$$tid PKRU checked" $(SERIAL); then \
+	    echo "  BAD     t$$tid did not check PKRU"; rc=1; \
 	  fi; \
 	done; \
 	n=$$(grep -o 'checkins=[0-9]*' $(SERIAL) | tail -1 | cut -d= -f2); \

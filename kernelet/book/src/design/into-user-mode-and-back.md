@@ -152,21 +152,25 @@ The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` an
 When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS and PKRU.
 If the same thread returns with its bases still live, the carrier can reuse them directly.
 On a fault, interrupt or full syscall entry, it reads the live hardware values back into the thread’s context.
-This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
-The endovisor restores the carrier's PKRU before running guest kernel code.
+This captures changes made directly by userspace with `WRFSBASE`, `WRGSBASE` or `WRPKRU`.
+On a full entry the endovisor restores the carrier's PKRU before running guest kernel code.
 
 With FSGSBASE and null selectors on both sides, Linux preserves the user bases across scheduling.
 The carrier can leave those bases installed and compare them with the next thread's values on return.
 It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
 Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
 
-On an ordinary 64-bit syscall with null selectors and matching PKRU, the carrier can keep the FS and GS bases live.
-This requires FSGSBASE, an active scheduling notifier, no host tracing and a guest that advertises `KLET_BOOT_DEFER_TLS`.
-A guest access to either base imports both through the `tls_base` service with virtual interrupts masked.
-A guest task switch also imports the pair before replacing it.
-If Linux schedules the carrier out first, the notifier captures the pair in carrier-private storage.
-On return the carrier restores a captured pair or installs the selected guest context if the guest imported the bases.
-When neither happened, it can return without reading either base.
+On a native 64-bit syscall with null selectors the carrier can leave FS, GS and PKRU live.
+This requires FSGSBASE, an active scheduling notifier, no host tracing and an image that requests both deferred TLS and deferred PKRU.
+A user thread can change PKRU immediately before the syscall.
+The hardware remains authoritative because guest kernel code uses supervisor mappings, including direct-map aliases for copies of user data.
+
+The first call through the host service dispatcher or Linux switch-out saves all three registers in private storage and restores the host's PKRU.
+The ordinary `user_run` return bypasses that dispatcher.
+With virtual interrupts masked, vOSTD imports all three together before reading or replacing any of them.
+The guest scheduler saves each thread's PKRU independently of TLS and floating-point state.
+A child inherits the current value, and exec resets it.
+On return the carrier installs the selected context after an import, restores the private snapshot if one exists, or leaves the live registers untouched.
 
 The full syscall hook keeps the entry snapshot on its Linux stack.
 If the user bases remained installed and Linux did not switch the carrier out, the endovisor can compare that snapshot with the selected thread's TLS without another hardware read.

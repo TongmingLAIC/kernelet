@@ -5,6 +5,10 @@
 
 use super::cpu::context::GeneralRegs;
 
+// Match Linux at exec. Allow key 0 and disable access to keys 1–15
+// so existing threads do not gain access to keys allocated later.
+pub(super) const INITIAL_PKRU: u32 = 0x5555_5554;
+
 /// Linux x86-64 user code and data selectors used by the carrier.
 pub const USER_CS_VALUE: usize = 0x33;
 pub const USER_SS_VALUE: usize = 0x2b;
@@ -43,9 +47,7 @@ impl Default for RawUserContext {
             gs_base: 0,
             fsindex: 0,
             gsindex: 0,
-            // Match Linux at exec: allow key 0 and disable access to keys 1–15
-            // so existing threads do not gain access to keys allocated later.
-            pkru: 0x5555_5554,
+            pkru: INITIAL_PKRU,
         }
     }
 }

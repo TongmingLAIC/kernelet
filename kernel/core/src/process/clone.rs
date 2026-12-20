@@ -395,6 +395,8 @@ fn clone_child_task(
 
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
+    #[cfg(feature = "kernelet")]
+    let child_pkru = thread_local.supp_user_context().pkru().get();
 
     // Clone namespaces
     let child_user_ns = thread_local.borrow_user_ns().clone();
@@ -459,6 +461,11 @@ fn clone_child_task(
         #[cfg(target_arch = "x86_64")]
         {
             thread_builder = thread_builder.fs_base(child_fs_base).gs_base(child_gs_base);
+        }
+
+        #[cfg(feature = "kernelet")]
+        {
+            thread_builder = thread_builder.pkru(child_pkru);
         }
 
         // Deal with SETTID/CLEARTID flags
@@ -530,6 +537,8 @@ fn clone_child_process(
 
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
+    #[cfg(feature = "kernelet")]
+    let child_pkru = thread_local.supp_user_context().pkru().get();
 
     // Clone the namespaces
     let child_user_ns = clone_user_ns(clone_flags, thread_local)?;
@@ -597,6 +606,11 @@ fn clone_child_process(
             child_thread_builder = child_thread_builder
                 .fs_base(child_fs_base)
                 .gs_base(child_gs_base);
+        }
+
+        #[cfg(feature = "kernelet")]
+        {
+            child_thread_builder = child_thread_builder.pkru(child_pkru);
         }
 
         // Deal with SETTID/CLEARTID flags

@@ -18,6 +18,7 @@ KLET_BOOT_AGENT_XFER = 1 << 2
 KLET_BOOT_FLUSH_CURRENT = 1 << 3
 KLET_BOOT_IRQ_STACK = 1 << 4
 KLET_BOOT_DEFER_TLS = 1 << 5
+KLET_BOOT_DEFER_PKRU = 1 << 7
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
@@ -25,6 +26,7 @@ SUPPORTED_BOOT_REQUIREMENTS = (
     | KLET_BOOT_FLUSH_CURRENT
     | KLET_BOOT_IRQ_STACK
     | KLET_BOOT_DEFER_TLS
+    | KLET_BOOT_DEFER_PKRU
 )
 
 
@@ -75,6 +77,8 @@ def check(path):
     max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_PREFIX.size)
     if requirements & ~SUPPORTED_BOOT_REQUIREMENTS:
         raise ValueError('unsupported boot requirements')
+    if requirements & KLET_BOOT_DEFER_PKRU and not requirements & KLET_BOOT_DEFER_TLS:
+        raise ValueError('deferred PKRU requires deferred TLS')
     if not requirements & KLET_BOOT_IRQ_STACK:
         raise ValueError('image lacks the per-vCPU IRQ stack contract')
     if not max_vcpus:

@@ -328,6 +328,8 @@ fn set_cpu_context(
 
     // Reset FPU context.
     supp.fpu().set(FpuContext::new());
+    #[cfg(feature = "kernelet")]
+    supp.pkru().set(Default::default());
 
     // Clear the TLS pointer.
     #[cfg(target_arch = "x86_64")]

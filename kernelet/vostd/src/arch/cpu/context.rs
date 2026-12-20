@@ -4,7 +4,7 @@
 
 use crate::{
     abi::{KLET_RUN_EXCEPTION, KLET_RUN_KERNEL_EVENT, KLET_RUN_SYSCALL, KLET_RUN_USER_EVENT},
-    arch::trap::RawUserContext,
+    arch::trap::{self, RawUserContext},
     irq::DisabledLocalIrqGuard,
     mm::Vaddr,
     user::{ReturnReason, UserContextApi, UserContextApiInternal, UserModeHooks},
@@ -26,36 +26,62 @@ pub const USER_MODIFIABLE_RFLAGS: usize = (1 << 0)
     | (1 << 18); // AC
 
 crate::cpu_local_cell! {
+    static USER_PKRU: Pkru = Pkru(trap::INITIAL_PKRU);
     static USER_FS: FsBase = FsBase::new(0);
     static USER_GS: GsBase = GsBase::new(0);
 }
 
 #[inline]
-fn tls_live() -> bool {
+fn user_state_live() -> bool {
     crate::vcpu::vrec()
-        .tls_live
+        .user_state_live
         .load(core::sync::atomic::Ordering::Relaxed)
         != 0
 }
 
-// Read a single snapshot while pinned to the carrier. Import both bases
-// before overwriting either half of the CPU-local state.
-fn import_tls(guard: &DisabledLocalIrqGuard) {
-    if tls_live() {
+// Read a single snapshot while pinned to the carrier. Import all three
+// registers before overwriting any part of the CPU-local state.
+fn import_user_state(guard: &DisabledLocalIrqGuard) {
+    if user_state_live() {
         // SAFETY:
         // 1. `guard` keeps virtual interrupts masked on this vCPU.
-        // 2. `tls_live()` confirms that the carrier holds this thread's TLS.
-        // 3. The image requires `KLET_BOOT_DEFER_TLS`, so the host provides
-        //    this service and the matching GS slot in the vCPU record.
-        let fs = unsafe { (crate::abi::svc().tls_base)() };
+        // 2. `user_state_live()` confirms that the carrier holds this thread's state.
+        // 3. The image requires `KLET_BOOT_DEFER_PKRU`, so the host returns
+        //    `UserSnapshot` and publishes GS in the matching vCPU record.
+        let snapshot = unsafe { (crate::abi::svc().snapshot_user_state)() };
         let gs = crate::vcpu::vrec()
-            .tls_gs
+            .snapshot_gs
             .load(core::sync::atomic::Ordering::Relaxed);
-        USER_FS.store_with(guard, FsBase::new(fs as usize));
+        USER_PKRU.store_with(guard, Pkru(snapshot.pkru as u32));
+        USER_FS.store_with(guard, FsBase::new(snapshot.fs as usize));
         USER_GS.store_with(guard, GsBase::new(gs as usize));
         crate::vcpu::vrec()
-            .tls_live
+            .user_state_live
             .store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// User protection-key rights, independent of the FPU signal frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Pkru(u32);
+
+impl Default for Pkru {
+    fn default() -> Self {
+        Self(trap::INITIAL_PKRU)
+    }
+}
+
+impl Pkru {
+    /// Saves the current guest thread's access rights.
+    pub fn save(&mut self, guard: &DisabledLocalIrqGuard) {
+        import_user_state(guard);
+        *self = USER_PKRU.load_with(guard);
+    }
+
+    /// Stages this thread's access rights for its next user entry.
+    pub fn load(&self, guard: &DisabledLocalIrqGuard) {
+        import_user_state(guard);
+        USER_PKRU.store_with(guard, *self);
     }
 }
 
@@ -78,12 +104,12 @@ impl FsBase {
     }
     pub fn save(&mut self) {
         let guard = crate::irq::disable_local();
-        import_tls(&guard);
+        import_user_state(&guard);
         *self = USER_FS.load_with(&guard);
     }
     pub fn load(&self) {
         let guard = crate::irq::disable_local();
-        import_tls(&guard);
+        import_user_state(&guard);
         USER_FS.store_with(&guard, *self);
     }
 }
@@ -107,11 +133,11 @@ impl GsBase {
         self.base
     }
     pub fn save(&mut self, guard: &crate::irq::DisabledLocalIrqGuard) {
-        import_tls(guard);
+        import_user_state(guard);
         *self = USER_GS.load_with(guard);
     }
     pub fn load(&self, guard: &crate::irq::DisabledLocalIrqGuard) {
-        import_tls(guard);
+        import_user_state(guard);
         USER_GS.store_with(guard, *self);
     }
 }
@@ -119,7 +145,7 @@ impl GsBase {
 /// Userspace CPU context, including general-purpose registers and exception
 /// information.
 ///
-/// The current thread's FS and GS state can remain on the vCPU.
+/// The current thread's FS, GS and PKRU state can remain on the vCPU.
 /// A kernel multiplexing user threads must save that state before switching
 /// away and restore it in [`UserModeHooks::pre_user_run`] before user entry.
 /// A trap may be handled without returning to the user loop's callback.
@@ -324,7 +350,8 @@ impl UserContextApiInternal for UserContext {
     #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
         self.user_context.general.rflags |= RFLAGS_IF;
-        if !tls_live() {
+        if !user_state_live() {
+            self.user_context.pkru = USER_PKRU.load_with(guard).0;
             let fs = USER_FS.load_with(guard);
             let gs = USER_GS.load_with(guard);
             self.user_context.fs_base = fs.base;
@@ -333,9 +360,10 @@ impl UserContextApiInternal for UserContext {
             self.user_context.gsindex = gs.selector;
         }
         self.return_reason = self.user_context.run();
-        if tls_live() {
+        if user_state_live() {
             return;
         }
+        USER_PKRU.store_with(guard, Pkru(self.user_context.pkru));
         USER_FS.store_with(
             guard,
             FsBase {

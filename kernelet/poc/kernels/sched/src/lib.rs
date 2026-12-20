@@ -33,7 +33,7 @@ use core::{
 use align_ext::AlignExt;
 use ostd::{
     arch::{
-        cpu::context::{FpuContext, FsBase, GsBase, UserContext},
+        cpu::context::{FpuContext, FsBase, GsBase, Pkru, UserContext},
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
@@ -113,6 +113,7 @@ struct UserRegisters {
     fpu: FpuContext,
     fs: FsBase,
     gs: GsBase,
+    pkru: Pkru,
 }
 
 impl UserModeHooks for UserSide {
@@ -122,6 +123,7 @@ impl UserModeHooks for UserSide {
         let registers = self.registers.disable_irq().lock();
         registers.fs.load();
         registers.gs.load(guard);
+        registers.pkru.load(guard);
         registers.fpu.load();
     }
 
@@ -708,6 +710,7 @@ fn user_task(
                     fpu: FpuContext::new(),
                     fs: FsBase::default(),
                     gs: GsBase::default(),
+                    pkru: Pkru::default(),
                 }),
             }),
         })
@@ -741,6 +744,7 @@ fn run_user_thread() {
             let mut registers = user.registers.disable_irq().lock();
             registers.fs.save();
             registers.gs.save(&guard);
+            registers.pkru.save(&guard);
             registers.fpu.save();
         }
         match reason {

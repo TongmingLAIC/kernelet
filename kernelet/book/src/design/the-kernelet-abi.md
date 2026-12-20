@@ -67,7 +67,13 @@ pub struct Services {
     pub stop: unsafe extern "C" fn(code: u64) -> !,
     // ... console_write, console_read_byte, agent_xfer
     pub slice_yield: unsafe extern "C" fn(u64),
-    pub(crate) tls_base: unsafe extern "C" fn() -> u64,
+    pub(crate) snapshot_user_state: unsafe extern "C" fn() -> UserSnapshot,
+}
+
+#[repr(C)]
+pub struct UserSnapshot {
+    pub fs: u64,
+    pub pkru: u64,
 }
 
 /// The kernelet functions the host may call.
@@ -106,7 +112,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
     cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS | KLET_BOOT_DEFER_PKRU | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
@@ -133,10 +139,14 @@ Before guest entry the host initializes three immutable fields in each vCPU reco
 `task_stack_size` gives the size in bytes of every successful `kstack_alloc` allocation.
 The interval from `irq_stack_top - irq_stack_size` up to but excluding `irq_stack_top` belongs to that vCPU until teardown.
 The guest may restart at the top of this stack only after abandoning the bootstrap context and while no IRQ frames are live there.
-Bit 5, `KLET_BOOT_DEFER_TLS`, indicates support for the appended `tls_base` service and the `tls_live` and `tls_gs` fields in the vCPU record.
-When `tls_live` is set, the guest must import both bases before changing either one or switching tasks.
-With virtual interrupts masked, `tls_base()` returns FS and places GS from the same snapshot in `tls_gs`.
-After importing both, the guest clears `tls_live`.
+Bit 5, `KLET_BOOT_DEFER_TLS`, reserves the service slot and the `user_state_live` and `snapshot_gs` fields for a deferred snapshot.
+Bit 7, `KLET_BOOT_DEFER_PKRU`, requires bit 5 and selects the two-word return convention of `snapshot_user_state`.
+Registration fails with `ENOEXEC` if bit 7 is set without bit 5.
+An otherwise valid image with bit 5 set and bit 7 clear receives full snapshots and never calls the extended service.
+When `user_state_live` is set, the guest must import FS, GS and PKRU before reading or replacing any of them or switching user threads.
+With virtual interrupts masked, `snapshot_user_state()` returns FS and zero-extended PKRU and places GS from the same snapshot in `snapshot_gs`.
+After importing all three, the guest clears `user_state_live`.
+An older host rejects the unknown requirement.
 An older guest continues to receive a full snapshot.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.

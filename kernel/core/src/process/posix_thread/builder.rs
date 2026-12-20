@@ -110,6 +110,14 @@ impl PosixThreadBuilder {
         self
     }
 
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn pkru(self, pkru: ostd::arch::cpu::context::Pkru) -> Self {
+        Self {
+            supp_user_context: self.supp_user_context.with_pkru(pkru),
+            ..self
+        }
+    }
+
     pub(crate) fn fpu_context(self, fpu_context: FpuContext) -> Self {
         Self {
             supp_user_context: self.supp_user_context.with_fpu_context(fpu_context),

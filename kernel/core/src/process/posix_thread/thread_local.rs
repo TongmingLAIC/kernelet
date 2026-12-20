@@ -2,6 +2,8 @@
 
 use core::cell::{Cell, Ref, RefCell, RefMut};
 
+#[cfg(feature = "kernelet")]
+use ostd::arch::cpu::context::Pkru;
 #[cfg(target_arch = "x86_64")]
 use ostd::arch::cpu::context::{FsBase, GsBase};
 use ostd::{
@@ -259,6 +261,8 @@ impl ThreadLocal {
 /// allows for better performance.
 pub(crate) struct SuppUserContext {
     fpu: CpuSync<FpuContext>,
+    #[cfg(feature = "kernelet")]
+    pkru: CpuSync<Pkru>,
     #[cfg(target_arch = "x86_64")]
     fs_base: CpuSync<FsBase>,
     #[cfg(target_arch = "x86_64")]
@@ -269,6 +273,8 @@ impl SuppUserContext {
     pub(crate) fn new() -> Self {
         Self {
             fpu: CpuSync::new(FpuContext::new()),
+            #[cfg(feature = "kernelet")]
+            pkru: CpuSync::new(Pkru::default()),
             #[cfg(target_arch = "x86_64")]
             fs_base: CpuSync::new(FsBase::default()),
             #[cfg(target_arch = "x86_64")]
@@ -293,6 +299,17 @@ impl SuppUserContext {
         self
     }
 
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn with_pkru(mut self, pkru: Pkru) -> Self {
+        self.pkru = CpuSync::new(pkru);
+        self
+    }
+
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn pkru(&self) -> &CpuSync<Pkru> {
+        &self.pkru
+    }
+
     pub(crate) fn fpu(&self) -> &CpuSync<FpuContext> {
         &self.fpu
     }
@@ -309,6 +326,8 @@ impl SuppUserContext {
 
     pub(crate) fn before_schedule(&self, guard: &DisabledLocalIrqGuard) {
         self.fpu.before_schedule(guard);
+        #[cfg(feature = "kernelet")]
+        self.pkru.before_schedule(guard);
         #[cfg(target_arch = "x86_64")]
         {
             self.fs_base.before_schedule(guard);
@@ -318,6 +337,8 @@ impl SuppUserContext {
 
     pub(crate) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
         self.fpu.before_user_exec(guard);
+        #[cfg(feature = "kernelet")]
+        self.pkru.before_user_exec(guard);
         #[cfg(target_arch = "x86_64")]
         {
             self.fs_base.before_user_exec(guard);

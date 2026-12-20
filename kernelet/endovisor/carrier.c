@@ -248,8 +248,8 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 		kvfree(c->allocation);
 		return NULL;
 	}
-	// Old images never import live TLS. They always use the full snapshot.
-	if ((inst->kind->boot_requirements & KLET_BOOT_DEFER_TLS) &&
+	// Older images expect an eager PKRU snapshot on every entry.
+	if ((inst->kind->boot_requirements & KLET_BOOT_DEFER_PKRU) &&
 	    boot_cpu_has(X86_FEATURE_FSGSBASE))
 		c->hooks.on_syscall = klet_on_syscall;
 	klet_inst_get(inst); /* the record's, dropped when it is freed */
@@ -354,17 +354,22 @@ static __always_inline void klet_set_tls(const struct klet_tls *from,
 	current->thread.gsbase = to->gs;
 }
 
-// Called with preemption disabled on the first schedule-out or guest read.
-void klet_capture_tls(struct klet_carrier *c)
+// Called with preemption disabled on the first schedule-out or service.
+// The live hardware value includes any WRPKRU immediately before SYSCALL.
+void klet_capture_user_state(struct klet_carrier *c)
 {
 	c->deferred_tls = klet_read_tls();
-	WRITE_ONCE(c->tls_captured, true);
+	c->deferred_pkru = read_pkru();
+	if (cpu_feature_enabled(X86_FEATURE_OSPKE) &&
+	    c->deferred_pkru != c->host_pkru)
+		wrpkru(c->host_pkru);
+	WRITE_ONCE(c->user_state_captured, true);
 }
 
 static void klet_exit_user_tls(struct klet_carrier *c)
 {
 	preempt_disable();
-	WRITE_ONCE(c->tls_deferred, false);
+	WRITE_ONCE(c->user_state_deferred, false);
 	klet_set_tls(NULL, &c->host_tls);
 	c->guest_tls_installed = false;
 	write_pkru(c->host_pkru);
@@ -912,7 +917,7 @@ static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
 	struct klet_tls guest;
 
 	preempt_disable();
-	WRITE_ONCE(c->vrec.tls_live, 0);
+	WRITE_ONCE(c->vrec.user_state_live, 0);
 	guest = klet_read_tls();
 	if (saved) {
 		saved->live = guest;
@@ -1305,26 +1310,37 @@ static noinline bool klet_on_syscall_slow(struct pt_regs *regs)
 	return true;
 }
 
-// Linux saved this carrier while the guest still owned a live TLS pair.
-// Restore the captured values even if the host changed TLS off CPU.
-static noinline void klet_restore_captured_tls(struct klet_carrier *c)
+// A host switch or service froze the guest registers.
+// Use the carrier-private snapshot even if Linux later changed TLS.
+static noinline void klet_restore_captured_state(struct klet_carrier *c)
 {
 	struct klet_tls from;
 
 	preempt_disable();
 	from = klet_read_tls();
 	klet_set_tls(&from, &c->deferred_tls);
+	write_pkru(c->deferred_pkru);
 	preempt_enable();
 }
 
-// Only take this path if no segment or permission change is needed.
-// A guest task switch materializes TLS through the ordinary CpuSync hooks.
+// A cooperating guest imports the snapshot before clearing the live flag.
+// Keep host PKRU private even if the guest clears the flag without an import.
+static noinline void klet_install_imported_context(struct klet_carrier *c,
+						   struct pt_regs *regs)
+{
+	if (!READ_ONCE(c->user_state_captured))
+		write_pkru(c->host_pkru);
+	klet_install_user_context(c, regs, NULL);
+}
+
+// The guest kernel uses supervisor mappings, including the direct map
+// for guest memory. Keep user PKRU live until a host service, schedule-out
+// or CpuSync import needs the snapshot. Never infer it from a previous call.
 static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
 	struct klet_user_ctx *x = c->ctx;
 	u16 fs, gs;
-	u32 pkru;
 
 	if (unlikely(c->state != KLET_USER || !x || !c->user_live ||
 		     regs->cs != __USER_CS || in_compat_syscall() ||
@@ -1335,16 +1351,14 @@ static bool klet_on_syscall(struct pt_regs *regs)
 
 	savesegment(fs, fs);
 	savesegment(gs, gs);
-	pkru = read_pkru();
-	if (unlikely(fs || gs || pkru != c->host_pkru))
+	if (unlikely(fs || gs))
 		return klet_on_syscall_slow(regs);
 
-	// The host saves FS, GS and PKRU when switching this Linux task.
+	// The notifier saves FS, GS and PKRU when Linux switches this task out.
 	// Publish the empty capture slot before arming the switch-out notifier.
-	WRITE_ONCE(c->tls_captured, false);
-	WRITE_ONCE(c->tls_deferred, true);
-	WRITE_ONCE(c->vrec.tls_live, 1);
-	x->pkru = pkru;
+	WRITE_ONCE(c->user_state_captured, false);
+	WRITE_ONCE(c->user_state_deferred, true);
+	WRITE_ONCE(c->vrec.user_state_live, 1);
 	klet_copy_from_user_regs(x, regs, regs->orig_ax);
 	c->user_live = false;
 	regs->orig_ax = -1;
@@ -1357,18 +1371,15 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	if (!klet_adopt_user_space_or_die(c))
 		return true;
 	// The notifier runs synchronously on this task. Disarm it before
-	// checking whether a host switch or a guest TLS access took place.
-	WRITE_ONCE(c->tls_deferred, false);
+	// checking whether a host switch or a guest register import took place.
+	WRITE_ONCE(c->user_state_deferred, false);
 	barrier();
-	if (unlikely(!READ_ONCE(c->vrec.tls_live))) {
-		klet_install_user_context(c, regs, NULL);
+	if (unlikely(!READ_ONCE(c->vrec.user_state_live))) {
+		klet_install_imported_context(c, regs);
 		return true;
 	}
-	if (unlikely(READ_ONCE(c->tls_captured)))
-		klet_restore_captured_tls(c);
-	c->host_pkru = read_pkru();
-	if (unlikely(READ_ONCE(c->ctx->pkru) != c->host_pkru))
-		write_pkru(READ_ONCE(c->ctx->pkru));
+	if (unlikely(READ_ONCE(c->user_state_captured)))
+		klet_restore_captured_state(c);
 	klet_publish_user_regs(c, regs);
 	return true;
 }
@@ -2060,6 +2071,14 @@ void klet_svc_body(struct klet_svc_args *args)
 	struct klet_carrier *c = klet_current_carrier();
 
 	klet_svc_prologue(c);
+	if (unlikely(READ_ONCE(c->user_state_deferred) &&
+		     !READ_ONCE(c->user_state_captured))) {
+		// A switch between the first check and pinning can capture it.
+		preempt_disable();
+		if (!READ_ONCE(c->user_state_captured))
+			klet_capture_user_state(c);
+		preempt_enable();
+	}
 	if (unlikely(READ_ONCE(c->slice_deadline_ns))) {
 		if (args->op == KLET_SVC_SLICE_YIELD)
 			klet_slice_handback(c, args->a0);
@@ -2123,17 +2142,14 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_VCPU_IDLE:
 		klet_do_vcpu_idle(c, args->a0);
 		break;
-	case KLET_SVC_TLS_BASE:
-		preempt_disable();
-		if (READ_ONCE(c->tls_deferred)) {
-			if (!READ_ONCE(c->tls_captured))
-				klet_capture_tls(c);
-			WRITE_ONCE(c->vrec.tls_gs, c->deferred_tls.gs);
+	case KLET_SVC_SNAPSHOT_USER_STATE:
+		// The service entry or an earlier switch froze all three values.
+		if (READ_ONCE(c->user_state_deferred)) {
+			WRITE_ONCE(c->vrec.snapshot_gs, c->deferred_tls.gs);
 			args->ret = c->deferred_tls.fs;
 		} else {
 			args->ret = 0;
 		}
-		preempt_enable();
 		break;
 	case KLET_SVC_VCPU_ON_SPIN:
 		klet_do_on_spin(c);
@@ -2403,9 +2419,16 @@ static void klet_svc_slice_yield(u64 grant)
 	klet_svc_enter(KLET_SVC_SLICE_YIELD, grant, 0, 0);
 }
 
-static u64 klet_svc_tls_base(void)
+static struct klet_user_snapshot klet_svc_snapshot_user_state(void)
 {
-	return klet_svc_enter(KLET_SVC_TLS_BASE, 0, 0, 0);
+	struct klet_carrier *c = klet_current_carrier();
+	u64 fs = klet_svc_enter(KLET_SVC_SNAPSHOT_USER_STATE, 0, 0, 0);
+
+	return (struct klet_user_snapshot){
+		.fs = fs,
+		.pkru = READ_ONCE(c->user_state_deferred) ? c->deferred_pkru :
+							    0,
+	};
 }
 
 static void klet_svc_vcpu_on_spin(void)
@@ -2490,5 +2513,5 @@ const struct klet_services klet_services = {
 	.console_read_byte = klet_svc_console_read_byte,
 	.agent_xfer = klet_svc_agent_xfer,
 	.slice_yield = klet_svc_slice_yield,
-	.tls_base = klet_svc_tls_base,
+	.snapshot_user_state = klet_svc_snapshot_user_state,
 };
