@@ -36,6 +36,7 @@
 
 - [Endovisor interfaces](endovisor/README.md)
 - [Carrier scheduling isolation and time slice extensions](endovisor/carrier-scheduling.md)
+- [Managing supplementary user CPU state](endovisor/supplementary-user-cpu-state.md)
 
 # runkl
 
