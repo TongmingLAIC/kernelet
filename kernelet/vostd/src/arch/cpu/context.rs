@@ -352,13 +352,17 @@ impl UserContextApiInternal for UserContext {
         );
     }
 
+    #[inline(always)]
     fn handle_trap<H: UserModeHooks>(
         &mut self,
         hooks: &H,
         guard: DisabledLocalIrqGuard,
     ) -> Option<ReturnReason> {
+        if self.return_reason == KLET_RUN_SYSCALL {
+            return Some(ReturnReason::UserSyscall);
+        }
+        core::hint::cold_path();
         match self.return_reason {
-            KLET_RUN_SYSCALL => Some(ReturnReason::UserSyscall),
             KLET_RUN_EXCEPTION => {
                 let frame = self.as_trap_frame();
                 self.exception =
