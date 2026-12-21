@@ -13,8 +13,9 @@ A virtual interrupt that interrupted guest user execution returns `2`.
 An event pending before guest execution begins returns `3`.
 vOSTD uses this distinction to charge timer ticks to the appropriate privilege level.
 
-The endovisor reads and writes one `RawUserContext`.
-It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, and the FS and GS bases and selectors.
+The endovisor and vOSTD share a `RawUserContext`.
+Its saved `TrapFrame` holds the fifteen general registers in Linux's `pt_regs` order, followed by the trap number, error code, RIP, CS, RFLAGS, RSP and SS.
+Outside the trap frame, the context records a pointer to the current general registers, the fault address, and the FS and GS bases and selectors.
 
 The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
 
@@ -49,9 +50,11 @@ If an interrupt is pending, the assembly jumps straight back to the guest with r
 
 ## Putting the registers where Linux will find them
 
-Whoever `klet_enter` returns into now has one job: copy the context into the carrier's `pt_regs`, so that when Linux returns to user mode, it returns to the tenant's program.
+The returning hook installs the selected task's saved frame on first entry and after a task switch.
+If the handler kept using this carrier's `pt_regs`, AX already holds the result.
+The hook still enforces the return-state restrictions.
 
-*Simplified from `endovisor/carrier.c`: `klet_install_user_context`.*
+*Simplified from `endovisor/carrier.c`: `klet_install_user_context` and `klet_publish_user_regs`.*
 
 ```c
 static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
@@ -60,27 +63,30 @@ static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *re
 	struct klet_user_ctx *x = c->ctx;
 
 	if (!klet_install_guest_tls(c, saved))
-		return;        /* invalid TLS becomes a guest exception */
-	regs->ax = x->rax; regs->bx = x->rbx; regs->cx = x->rcx; regs->dx = x->rdx;
-	regs->si = x->rsi; regs->di = x->rdi; regs->bp = x->rbp; regs->sp = x->rsp;
-	regs->r8 = x->r8;  /* ... through r15 ... */
-	regs->ip = x->rip;
-	regs->flags = (x->rflags & KLET_RFLAGS_USER) | X86_EFLAGS_IF | X86_EFLAGS_FIXED;
+		return;
+	if (x->gp_regs == &x->general) {
+		memcpy(regs, &x->general, sizeof(x->general));
+		regs->ip = x->rip;
+		regs->sp = x->rsp;
+		regs->flags = x->rflags;
+	}
+	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF | X86_EFLAGS_FIXED;
 	regs->cs = __USER_CS;
 	regs->ss = __USER_DS;
-	regs->orig_ax = -1;      /* no system call in progress: Linux must not try to restart one */
+	regs->orig_ax = -1;
+	c->user_live = true;
 }
 ```
 
 Three details keep this safe. The flags are sanitized: the interrupt-enable bit is forced on and the privilege-level bits are cleared, so a tenant cannot talk its kernel into giving it a program that runs with interrupts off. The code and stack segment selectors are fixed to Linux's user segments. And `orig_ax`, Linux's record of which system call is in progress, is set to -1, which switches off Linux's system-call restart logic; restarting is the kernel proper's business.
 
-The first trip needs nothing special. The carrier arrived by a system call, so the registers Linux will restore are the `pt_regs` of that call, and the resume hook overwrites them as it will on every later trip; the registers the exec had prepared for the carrier's own program, which does not exist, are simply never used.
+On the first trip, the resume hook overwrites the registers that exec prepared for the carrier with the initial state of the tenant.
 
 ## Coming back by a system call
 
 The tenant runs, and executes `syscall`. Linux saves its registers in `pt_regs`, finds the task's hooks, and calls the syscall hook:
 
-*Simplified from `endovisor/carrier.c`: `klet_on_syscall_slow`, `klet_regs_to_ctx`.*
+*Simplified from `endovisor/carrier.c`: `klet_on_syscall_slow` with the register handoff inlined.*
 
 ```c
 static bool klet_on_syscall_slow(struct pt_regs *regs)
@@ -97,8 +103,10 @@ static bool klet_on_syscall_slow(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs, regs->orig_ax, &saved);
-	c->user_live = false;                       /* the context is now the authority on the registers */
+	klet_save_guest_tls(c, &saved);
+	regs->ax = regs->orig_ax;
+	c->ctx->gp_regs = (struct klet_general_regs *)regs;
+	c->user_live = false;
 	regs->orig_ax = -1;
 	klet_enter(c, KLET_RUN_SYSCALL);            /* run the kernelet: user_run returns 0 there */
 
@@ -106,26 +114,16 @@ static bool klet_on_syscall_slow(struct pt_regs *regs)
 	if (c->state == KLET_USER) {
 		klet_space_adopt(c, c->vrec.space);     /* the right address space: built with tenant memory */
 		klet_install_user_context(c, regs, &saved); /* its new registers */
-		c->user_live = true;                    /* from here on pt_regs is the authority, until the next hook */
 	} else {
 		klet_carrier_die(c);                    /* the kernelet stopped instead */
 	}
 	return true;                                /* Linux: do not dispatch this call */
 }
-
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
-			     unsigned long rax, struct klet_syscall_tls *saved)
-{
-	// Read hardware TLS into the context and, if requested, the hook snapshot.
-	x->rax = rax;
-	x->rbx = regs->bx; /* ... every register ... */ x->rip = regs->ip; x->rflags = regs->flags;
-	x->trap_num = 0; x->error_code = 0; x->fault_addr = 0;
-}
 ```
 
 The hook calls `klet_resume_user` through `klet_enter`. The assembly saves the Linux stack and jumps to the guest continuation with 0 in AX. The loop invokes its callback with `UserSyscall`. When the callback returns `false`, the loop prepares the next entry into user mode. The guest jumps to `klet_user_run`, which restores the Linux stack and returns to this invocation of the hook. The hook installs the result and returns `true`, so Linux skips its own syscall table.
 
-The kernel proper sees exactly the registers it would see on a machine. The `syscall` instruction itself overwrites two registers on the way in: it puts the return address in `rcx` and the flags in `r11`. `pt_regs` holds them as the instruction left them, and the call number is in `orig_ax`, where Linux's entry code put it.
+The `syscall` instruction puts the return address in `rcx` and the flags in `r11`. Linux saves both in `pt_regs` and records the call number in `orig_ax` before invoking the hook.
 
 ```mermaid
 sequenceDiagram
@@ -135,17 +133,22 @@ sequenceDiagram
     participant K as kernelet
     U->>L: syscall
     L->>E: hooks->on_syscall(regs)
-    E->>E: pt_regs -> ctx
+    E->>E: Save syscall number and lend pt_regs
     E->>K: klet_enter
     Note over K: user_run returns 0
     K->>K: handle_syscall
     K->>E: user_run again
-    E->>E: ctx -> pt_regs
+    E->>E: Reuse pt_regs or install a saved frame
     E->>L: true: skip the table
     L->>U: return to user mode
 ```
 
-The task that returns to user mode can differ from the one that issued the syscall. The hook copies the incoming registers into the outgoing task's own context before the guest can schedule. On return it installs the selected task's context in the carrier's `pt_regs`. A blocked task therefore keeps its registers even if it resumes on a different carrier. The scheduler never needs a pointer into a Linux stack.
+Linux puts `-ENOSYS` in AX on entry. The hook restores the syscall number from `orig_ax` into AX. The guest reads the number and arguments directly from `pt_regs` and writes the result back to AX in the same frame.
+
+A task that blocks in `read` can resume on a different carrier.
+Before another task reuses the original carrier, vOSTD saves the outgoing task's registers.
+The handler then continues using its saved frame.
+[Syscall registers on the carrier stack](../vostd/syscall-registers.md) explains when a copy is necessary and which register views can cross a task switch.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
@@ -284,7 +287,7 @@ static void klet_on_resume(struct pt_regs *regs)
 
 The loop shape matters: each `klet_enter` returns when the kernelet calls `user_run` again, and the hook then goes around once more to see whether anything else is pending before it finally applies the registers and returns to Linux.
 
-Before an exception is reported, by either route, the hook copies the current `pt_regs` into the context, so that the kernel proper sees the faulting instruction's registers. The copy, `klet_regs_snapshot`, is needed because the context still holds the registers of the previous trip. `user_live` says which of the two copies is the authority: it is set when the context is applied to `pt_regs`, and cleared when `pt_regs` is copied back into the context, by the syscall hook or by a snapshot; so the snapshot is taken exactly once per trip, and never over registers the kernelet has already seen.
+When an exception or interrupt arrives from user mode, `klet_regs_snapshot` copies the interrupted registers and redirects the register pointer to the saved frame. The carrier's `user_live` flag records whether the tenant has run since the last installation. Both syscall entry and a snapshot clear it, so a pending event before user entry cannot overwrite the guest's edits with an older frame.
 
 The same flag keeps the hook from rewinding a tenant when it runs for Linux's own work. The exit loop runs the hook for work of Linux's own as well, a reschedule, a signal the drain dropped, a stop and a continue, and then nothing is pending for the kernelet and the registers in `pt_regs` are the tenant's live ones. Applying the context over them would send the tenant back to the return of its last system call, a rewind of everything it had done since, so the hook leaves them alone and returns. The hook therefore runs for every kind of exit work, not only the kernelet's, and is written to find nothing of its own to do.
 
@@ -354,6 +357,6 @@ The build checks that the console file holds the greeting, that the serial log h
 
 <div class="recap">
 
-**Recap.** The user-mode loop invokes `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
+**Recap.** The user-mode loop invokes `user_run` to enter the tenant. On a syscall, Linux saves the tenant's registers and the endovisor lends that frame to vOSTD. The callback can return a result in AX without copying the full frame. A guest task switch saves the registers before another task can reuse the carrier. The resume hook takes a snapshot for a user exception and reports it through `user_run`.
 
 </div>

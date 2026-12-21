@@ -443,7 +443,8 @@ struct klet_create {
 ##### Per-image vCPU limit
 
 The image declares its vCPU limit and boot requirements in the entry table.
-Registration rejects a zero CPU limit, unknown requirement bits or a missing [`KLET_BOOT_IRQ_STACK` requirement](the-kernelet-abi.md#the-three-tables).
+Registration rejects a zero CPU limit or unknown requirement bits.
+The image must declare both [`KLET_BOOT_IRQ_STACK` and `KLET_BOOT_SYSCALL_FRAME`](the-kernelet-abi.md#the-three-tables).
 For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
 vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
 The endovisor checks the host paging mode before entering the image.

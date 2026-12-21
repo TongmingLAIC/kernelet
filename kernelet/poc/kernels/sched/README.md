@@ -13,7 +13,8 @@ sandbox's command line picks one with `mode=`:
 | `policy` | `make -C poc sched-policy` | two CPU-bound user threads rotate on timer ticks without system calls; the trace is checked against a reference model (`poc/tests/sched/sched-model.py`) |
 | `stop` | `make -C poc sched-stop` | Power off while a peer spins with a guard and masked virtual IRQs. Verify the holder reads a normal exit with code zero. |
 | `preempt` | `make -C poc sched-preempt` | Under all three Linux preemption models, Linux schedules the carrier out under both guard types and inside an IRQ handler. Timer callbacks check the local IRQ stack during bootstrap, on a masked IRQ drain and on asynchronous delivery. Both vCPUs wait for a tick with 8 KiB of live task data and verify the data after return. Timer callbacks also run under a spin lock. Even a tick after unlock leaves the peer waiting for an explicit scheduling point. A user tick wakes a worker that posts an event before the interrupted thread reenters user mode. A canceled park preserves the request and a delayed KICK cannot displace a higher-priority task. A remote wake after an empty queue check skips the host idle call both at boot and after a task exits. |
-| `fpu` | `make -C poc sched-fpu` | Two threads on one vCPU check XMM registers and distinct FS/GS selectors after each switch. When Linux enables FSGSBASE, they also verify four distinct nonzero bases. Null selectors exercise deferred TLS on one thread while nonzero selectors force a full snapshot on the other. |
+| `fpu` | `make -C poc sched-fpu` | Two threads on one vCPU check XMM registers and distinct FS/GS selectors after each switch. When Linux enables FSGSBASE, they also verify four distinct nonzero bases. Null selectors exercise deferred TLS on one thread while nonzero selectors force a full snapshot on the other. Both verify general registers and syscall results across yields. |
+| `migrate` | `make -C poc sched-migrate` | A tenant blocks in a syscall on vCPU 0 and resumes on vCPU 1. The next two syscalls check the return value, restore a register snapshot in place and verify that replacing the context clears its registration. A helper must run during the final yield. |
 | `fair` | `make -C poc sched-fair` (measurement) | a sibling control group's share of the processors does not depend on how many tasks the sandbox runs |
 | `perf` | `make -C poc sched-perf` (measurement) | the cost of a kernelet task switch, a wake-up on the same and on the other vCPU, and a round trip between two tenant processes on one vCPU (timed in user mode, like the native one), beside native Linux's |
 
@@ -26,5 +27,5 @@ and [the measurements](../../../book/src/design/what-it-costs.md#tasks).
 | file | what it is |
 |---|---|
 | `src/lib.rs` | the scheduler and the scenarios |
-| `sched.S` | the tenant program: a CPU-bound loop, floating-point check-ins or timed yields |
+| `sched.S` | the tenant program: a CPU-bound loop, register checks, migration or timed yields |
 | `Cargo.toml` | the crate (`schedk`) |
