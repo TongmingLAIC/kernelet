@@ -55,6 +55,7 @@ if [ "$(uname -m)" = "x86_64" ]; then
     ./ptrace/debugger
     ./ptrace/read_write_regs
     ./ptrace/regset
+    ./ptrace/syscall_entry
 fi
 
 ./sched/ioprio_permission

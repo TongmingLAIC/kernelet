@@ -15,7 +15,10 @@ use crate::{
     cpu::LinuxAbi,
     prelude::*,
     process::{
-        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
+        posix_thread::{
+            AsPosixThread, FIRST_POSIX_TID, ThreadLocal,
+            ptrace::{PtraceStopResult, SyscallPhase},
+        },
         signal::{HandlePendingSignal, PauseReason, handle_pending_signal},
     },
     syscall::handle_syscall,
@@ -85,11 +88,31 @@ pub(crate) fn create_new_user_task(
                     ctx.thread_local
                         .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
 
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(
+                        ctx,
+                        user_ctx,
+                        SyscallPhase::Entry,
+                    );
                     if !matches!(res, PtraceStopResult::Interrupted) {
+                        // A tracer can replace orig_rax or cancel the syscall
+                        // while leaving its own result in AX.
+                        #[cfg(target_arch = "x86_64")]
+                        if matches!(res, PtraceStopResult::Continued(_)) {
+                            if let Some(number) = ctx.thread_local.orig_syscall_ret() {
+                                user_ctx.set_rax(number);
+                                handle_syscall(ctx, user_ctx);
+                            }
+                        } else {
+                            handle_syscall(ctx, user_ctx);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
                         handle_syscall(ctx, user_ctx);
 
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                        ctx.posix_thread.ptrace_may_stop_on_syscall(
+                            ctx,
+                            user_ctx,
+                            SyscallPhase::Exit,
+                        );
                     }
                 }
                 ReturnReason::KernelEvent => {

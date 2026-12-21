@@ -29,6 +29,13 @@ pub(in crate::process) use util::PtraceEvent;
 use util::StopDeliverySignal;
 pub(crate) use util::{PtraceContRequest, PtraceOptions, PtraceStopResult, PtraceWaitStatus};
 
+/// Distinguishes the register state exposed at the two syscall stops.
+#[derive(Clone, Copy)]
+pub(crate) enum SyscallPhase {
+    Entry,
+    Exit,
+}
+
 impl PosixThread {
     /// Returns whether this thread is being traced.
     pub(in crate::process) fn is_traced(&self) -> bool {
@@ -105,9 +112,10 @@ impl PosixThread {
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
+        phase: SyscallPhase,
     ) -> PtraceStopResult {
         if let Some(status) = self.tracee_status.get() {
-            status.ptrace_may_stop_on_syscall(ctx, user_ctx)
+            status.ptrace_may_stop_on_syscall(ctx, user_ctx, phase)
         } else {
             PtraceStopResult::NotTraced(None)
         }
@@ -477,6 +485,7 @@ impl TraceeStatus {
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
+        phase: SyscallPhase,
     ) -> PtraceStopResult {
         let state = self.state.lock();
 
@@ -486,6 +495,16 @@ impl TraceeStatus {
         if !state.is_tracing_syscall {
             return PtraceStopResult::NotTraced(None);
         }
+
+        // On x86, orig_rax holds the requested number and AX holds the
+        // default result if the tracer cancels the call. Change AX only
+        // after the locked check confirms an actual entry stop.
+        #[cfg(target_arch = "x86_64")]
+        if matches!(phase, SyscallPhase::Entry) {
+            user_ctx.set_rax(-(Errno::ENOSYS as i32) as usize);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = phase;
 
         let siginfo = util::syscall_stop_siginfo(&state.options, ctx);
         let signal = Box::new(RawSignal::new(siginfo));
