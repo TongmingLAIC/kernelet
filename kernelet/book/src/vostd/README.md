@@ -4,6 +4,8 @@ vOSTD exposes an OSTD-shaped Rust API to kernelet kernel code, using endovisor h
 
 See [vCPU-local state](vcpu-local-state.md) for how static cells, preemption guards and virtual interrupt guards follow a vCPU across host CPU migrations.
 
+See [Syscall registers on the carrier stack](syscall-registers.md) for when a task can use the carrier's registers directly and how to transfer a register snapshot to another task.
+
 ## Panic handling
 
 vOSTD exposes OSTD's `panic` module and `#[ostd::panic_handler]` attribute with the same API. Kernel code can use the same thread-entry wrapper with either panic strategy. `make -C kernelet image KLET_KERNEL=asterinas KLET_PANIC=abort` selects the default strategy; `KLET_PANIC=unwind` enables stack unwinding.
