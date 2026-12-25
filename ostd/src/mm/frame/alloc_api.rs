@@ -48,12 +48,12 @@ impl FrameAllocOptions {
     /// Allocates a single frame with additional metadata.
     pub fn alloc_frame_with<M: AnyFrameMeta>(&self, metadata: M) -> Result<Frame<M>> {
         let single_layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
-        let frame = registered_allocator()
+        let (frame, prezeroed) = super::allocator::get_global_frame_allocator()
             .alloc(single_layout)
-            .map(|paddr| UniqueFrame::from_unused(paddr, metadata).unwrap())
+            .map(|paddr| UniqueFrame::from_unused_checked(paddr, metadata).unwrap())
             .ok_or(Error::NoMemory)?;
 
-        if self.zeroed {
+        if self.zeroed && !prezeroed {
             let addr = paddr_to_vaddr(frame.paddr()) as *mut u8;
             // SAFETY: The unique handle prevents other owners during zeroing.
             unsafe { core::ptr::write_bytes(addr, 0, PAGE_SIZE) }
@@ -84,7 +84,7 @@ impl FrameAllocOptions {
         }
         let size = nframes.checked_mul(PAGE_SIZE).ok_or(Error::NoMemory)?;
         let layout = Layout::from_size_align(size, PAGE_SIZE).map_err(|_| Error::NoMemory)?;
-        let start = registered_allocator()
+        let start = super::allocator::get_global_frame_allocator()
             .alloc(layout)
             .ok_or(Error::NoMemory)?;
         Ok(Segment::from_allocated(
