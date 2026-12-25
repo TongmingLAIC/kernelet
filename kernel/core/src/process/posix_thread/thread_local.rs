@@ -8,7 +8,10 @@ use ostd::{
     arch::cpu::context::FpuContext, irq::DisabledLocalIrqGuard, sync::RwArc, task::CurrentTask,
 };
 
-use super::{RobustListHead, cpu_sync::CpuSync};
+use super::{
+    RobustListHead,
+    cpu_sync::{CpuSync, UserReg},
+};
 use crate::{
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
     prelude::*,
@@ -258,6 +261,9 @@ impl ThreadLocal {
 /// dividing userspace CPU states into `UserContext` and `SuppUserContext`
 /// allows for better performance.
 pub(crate) struct SuppUserContext {
+    // True only when every register is OnCpu. Accessing a cached value,
+    // including a read that makes both copies current, invalidates it.
+    ready_for_user: Cell<bool>,
     fpu: CpuSync<FpuContext>,
     #[cfg(target_arch = "x86_64")]
     fs_base: CpuSync<FsBase>,
@@ -268,6 +274,7 @@ pub(crate) struct SuppUserContext {
 impl SuppUserContext {
     pub(crate) fn new() -> Self {
         Self {
+            ready_for_user: Cell::new(false),
             fpu: CpuSync::new(FpuContext::new()),
             #[cfg(target_arch = "x86_64")]
             fs_base: CpuSync::new(FsBase::default()),
@@ -277,37 +284,50 @@ impl SuppUserContext {
     }
 
     pub(crate) fn with_fpu_context(mut self, ctx: FpuContext) -> Self {
+        self.ready_for_user.set(false);
         self.fpu = CpuSync::new(ctx);
         self
     }
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn with_fs_base(mut self, fs_base: FsBase) -> Self {
+        self.ready_for_user.set(false);
         self.fs_base = CpuSync::new(fs_base);
         self
     }
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn with_gs_base(mut self, gs_base: GsBase) -> Self {
+        self.ready_for_user.set(false);
         self.gs_base = CpuSync::new(gs_base);
         self
     }
 
-    pub(crate) fn fpu(&self) -> &CpuSync<FpuContext> {
-        &self.fpu
+    pub(crate) fn fpu(&self) -> UserRegAccessor<'_, FpuContext> {
+        UserRegAccessor {
+            reg: &self.fpu,
+            ready: &self.ready_for_user,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn fs_base(&self) -> &CpuSync<FsBase> {
-        &self.fs_base
+    pub(crate) fn fs_base(&self) -> UserRegAccessor<'_, FsBase> {
+        UserRegAccessor {
+            reg: &self.fs_base,
+            ready: &self.ready_for_user,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn gs_base(&self) -> &CpuSync<GsBase> {
-        &self.gs_base
+    pub(crate) fn gs_base(&self) -> UserRegAccessor<'_, GsBase> {
+        UserRegAccessor {
+            reg: &self.gs_base,
+            ready: &self.ready_for_user,
+        }
     }
 
     pub(crate) fn before_schedule(&self, guard: &DisabledLocalIrqGuard) {
+        self.ready_for_user.set(false);
         self.fpu.before_schedule(guard);
         #[cfg(target_arch = "x86_64")]
         {
@@ -317,12 +337,38 @@ impl SuppUserContext {
     }
 
     pub(crate) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
+        if self.ready_for_user.get() {
+            return;
+        }
+        core::hint::cold_path();
         self.fpu.before_user_exec(guard);
         #[cfg(target_arch = "x86_64")]
         {
             self.fs_base.before_user_exec(guard);
             self.gs_base.before_user_exec(guard);
         }
+        self.ready_for_user.set(true);
+    }
+}
+
+/// Invalidates the summary on each operation, even for a retained accessor.
+pub(crate) struct UserRegAccessor<'a, R> {
+    reg: &'a CpuSync<R>,
+    ready: &'a Cell<bool>,
+}
+
+impl<R: UserReg> UserRegAccessor<'_, R> {
+    pub(crate) fn get(&self) -> R
+    where
+        R: Clone,
+    {
+        self.ready.set(false);
+        self.reg.get()
+    }
+
+    pub(crate) fn set(&self, value: R) {
+        self.ready.set(false);
+        self.reg.set(value);
     }
 }
 
