@@ -50,12 +50,14 @@ For copies and fills, the processor leaves the remaining byte count in `RCX`.
 The fixup reports the fault code separately because even zero is a valid code for a kernel read of a missing page.
 
 vOSTD limits each transfer to 64 KiB per call so a long copy returns to guest code regularly.
-It masks virtual interrupts around the service call. The guest fault handler runs after the service returns and the access window has closed.
+The endovisor [redirects an interrupt return](virtual-interrupts.md#the-watch-timer) only when the interrupted instruction belongs to the guest image.
+The entire SMAP window lies in the endovisor module, so vOSTD leaves the caller's virtual IRQ mask unchanged.
+By the time a guest interrupt or fault handler can run, the window has closed.
 
 *Unchanged from `vostd/src/arch/mm.rs`: part of `transfer`.*
 
 ```rust
-        let result = with_irqs_masked(|| access_fn(offset, chunk));
+        let result = access_fn(offset, chunk);
         let done = chunk - result.value;
         left -= done;
         if result.error_code == KLET_ACCESS_OK {

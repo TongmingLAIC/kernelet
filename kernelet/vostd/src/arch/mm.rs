@@ -8,7 +8,6 @@ use crate::{
     abi::{self, AccessResult, KLET_ACCESS_OK, UserAccessOp},
     arch::cpu::context::PageFaultErrorCode,
     mm::{PagingConstsTrait, PagingLevel, fault},
-    task::preempt::cpu_local::with_irqs_masked,
     vcpu,
 };
 
@@ -34,8 +33,8 @@ pub(crate) fn is_current_space(id: u64) -> bool {
 ///
 /// Each `user_access` call processes at most `USER_ACCESS_CHUNK` bytes so long
 /// transfers return to guest text promptly for eviction and preemption checks.
-/// `REP MOVSB` and `REP STOSB` leave the unprocessed byte count in `RCX` on a
-/// fault, allowing the loop to resume at the failing byte once resolved.
+/// The service reports the unprocessed byte count on a fault, allowing the
+/// loop to resume at the failing byte once resolved.
 fn transfer(
     dst: usize,
     src: usize,
@@ -48,7 +47,9 @@ fn transfer(
     while left != 0 {
         let offset = len - left;
         let chunk = left.min(USER_ACCESS_CHUNK);
-        let result = with_irqs_masked(|| access_fn(offset, chunk));
+        // Only guest image text can receive a virtual IRQ upcall. The
+        // endovisor closes the SMAP window before returning to that text.
+        let result = access_fn(offset, chunk);
         let done = chunk - result.value;
         left -= done;
         if result.error_code == KLET_ACCESS_OK {
@@ -68,8 +69,12 @@ fn transfer(
     0
 }
 
+/// Copies bytes between ranges that may include user memory.
+///
 /// # Safety
 /// Both ranges must be valid for their access or lie in user space.
+// Keep LTO from duplicating the chunk and retry loop at each typed read.
+#[inline(never)]
 pub(crate) unsafe fn __memcpy_fallible(dst: *mut u8, src: *const u8, len: usize) -> usize {
     transfer(dst.addr(), src.addr(), len, |offset, left| {
         let op = UserAccessOp::Copy(src.wrapping_add(offset));
@@ -94,9 +99,7 @@ pub(crate) unsafe fn __memset_fallible(dst: *mut u8, value: u8, len: usize) -> u
 unsafe fn atomic(ptr: *mut u32, op: UserAccessOp) -> u64 {
     loop {
         // SAFETY: The caller guarantees one aligned word. A fault commits no write.
-        let result = with_irqs_masked(|| unsafe {
-            (abi::svc().user_access)(ptr.cast(), size_of::<u32>(), op)
-        });
+        let result = unsafe { (abi::svc().user_access)(ptr.cast(), size_of::<u32>(), op) };
         if result.error_code == KLET_ACCESS_OK {
             return result.value as u64;
         }

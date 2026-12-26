@@ -16,6 +16,7 @@ pub fn inject_user_page_fault_handler(handler: UserPageFaultHandler) {
 }
 
 /// Delivers the fault after the host has closed the user access window.
+#[cold]
 pub(crate) fn handle(addr: usize, error_code: PageFaultErrorCode) -> bool {
     let Some(handler) = HANDLER.get() else {
         return false;
