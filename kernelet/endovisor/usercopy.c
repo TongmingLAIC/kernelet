@@ -30,21 +30,39 @@ struct klet_access_result klet_user_access(void *addr, unsigned long len,
 	case KLET_ACCESS_COPY:
 		pagefault_disable();
 		__uaccess_begin_nospec();
-		asm volatile("1: rep movsb\n2:\n" KLET_FIXUP
-			     : "+D"(addr), "+S"(op.src), "+c"(value),
-			       "+d"(error)
-			     :
-			     : "memory");
+		// Short unaligned strings start with individual byte reads.
+		// A single `movsb` either completes or leaves one byte to retry.
+		if (len == 1) {
+			asm volatile("1: movsb\n2:\n" KLET_FIXUP
+				     : "+D"(addr), "+S"(op.src), "+d"(error)
+				     :
+				     : "memory");
+			value = error != KLET_ACCESS_OK;
+		} else {
+			asm volatile("1: rep movsb\n2:\n" KLET_FIXUP
+				     : "+D"(addr), "+S"(op.src), "+c"(value),
+				       "+d"(error)
+				     :
+				     : "memory");
+		}
 		__uaccess_end();
 		pagefault_enable();
 		break;
 	case KLET_ACCESS_SET:
 		pagefault_disable();
 		__uaccess_begin_nospec();
-		asm volatile("1: rep stosb\n2:\n" KLET_FIXUP
-			     : "+D"(addr), "+c"(value), "+d"(error)
-			     : "a"(op.byte)
-			     : "memory");
+		if (len == 1) {
+			asm volatile("1: stosb\n2:\n" KLET_FIXUP
+				     : "+D"(addr), "+d"(error)
+				     : "a"(op.byte)
+				     : "memory");
+			value = error != KLET_ACCESS_OK;
+		} else {
+			asm volatile("1: rep stosb\n2:\n" KLET_FIXUP
+				     : "+D"(addr), "+c"(value), "+d"(error)
+				     : "a"(op.byte)
+				     : "memory");
+		}
 		__uaccess_end();
 		pagefault_enable();
 		break;

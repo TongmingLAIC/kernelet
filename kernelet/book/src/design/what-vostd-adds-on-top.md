@@ -45,8 +45,9 @@ An exception-table entry tells Linux where to resume if that instruction faults,
 
 </div>
 
-The endovisor brackets a copy (`rep movsb`), fill (`rep stosb`), atomic load or compare-and-exchange with that window.
-For copies and fills, the processor leaves the remaining byte count in `RCX`.
+The endovisor brackets each copy, fill, atomic load or compare-and-exchange with that window.
+For a single byte, `movsb` or `stosb` either completes or faults with one byte left.
+For longer copies and fills, `rep movsb` and `rep stosb` leave the remaining byte count in `RCX`.
 The fixup reports the fault code separately because even zero is a valid code for a kernel read of a missing page.
 
 vOSTD limits each transfer to 64 KiB per call so a long copy returns to guest code regularly.
