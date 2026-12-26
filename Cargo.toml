@@ -121,6 +121,9 @@ default-members = [
 exclude = [
     "kernelet/allocators", # Built and tested in the nested kernelet workspace.
     "kernelet/vostd",
+    "kernelet/typedio/core",
+    "kernelet/typedio/derive",
+    "kernelet/typedio/protocols",
     "kernel/libs/comp-sys/cargo-component",
     "kernel/libs/comp-sys/component",
     "kernel/libs/comp-sys/component-macro",
@@ -153,6 +156,8 @@ license = "MPL-2.0"
 edition = "2024"
 
 [workspace.dependencies]
+typed-io = { path = "kernelet/typedio/core", default-features = false }
+typed-io-protocols = { path = "kernelet/typedio/protocols", default-features = false }
 ostd = { path = "ostd", version = "0.19.0" }
 vostd = { path = "kernelet/vostd" }
 kernelet-allocators = { path = "kernelet/allocators" }

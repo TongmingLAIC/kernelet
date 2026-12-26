@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Configure and run the packaged Asterinas /init in a kernelet."""
+"""Configure writes CONFIG and its sibling modules/order. Configure and run the packaged Asterinas /init in a kernelet."""
 
 import json
 import os
@@ -15,6 +15,19 @@ SLOTS_PER_PAGE = 4096 // 64
 
 def rounded_grant_mib(mib):
     return ((mib + GRANT_UNIT_MIB - 1) // GRANT_UNIT_MIB) * GRANT_UNIT_MIB
+
+
+def typedio_constants():
+    """Read CID and spin limits shared with endovisor/uapi/klet_vsock.h."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[2] / "typedio/core/export_abi.py"
+    spec = importlib.util.spec_from_file_location("typedio_abi", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    names = ["VSOCK_FIRST_GUEST_CID", "VSOCK_CID_ANY", "VSOCK_SPIN_DEFAULT_US", "VSOCK_SPIN_MAX_US"]
+    return {line.split()[1][4:]: int(line.split()[2].rstrip("U"))
+            for line in module.generate_header(selected=names).splitlines()
+            if line.startswith("#define TIO_")}
 
 
 def configure(path, archive):
@@ -48,6 +61,17 @@ def configure(path, archive):
         "USER=root",
         "PATH=/bin:/benchmark",
     ]
+    if env.get("ASTER_TYPEDIO_SELFTEST") == "1":
+        params.append("typedio.selftest")
+    limits = typedio_constants()
+    guest_spin = env.get("ASTER_VSOCK_SPIN", "1")
+    if guest_spin not in ("0", "1"):
+        sys.exit("ASTER_VSOCK_SPIN must be 0 or 1")
+    host_spin_us = int(env.get("ASTER_HOST_VSOCK_SPIN_US") or limits["VSOCK_SPIN_DEFAULT_US"])
+    if not 0 <= host_spin_us <= limits["VSOCK_SPIN_MAX_US"]:
+        sys.exit(f"ASTER_HOST_VSOCK_SPIN_US must be between 0 and {limits['VSOCK_SPIN_MAX_US']}")
+    if guest_spin == "0":
+        params.append("typedio_vsock_spin=0")
     # Older externally supplied archives still use this flag to select fixtures.
     if env.get("ASTER_INITRAMFS"):
         params.append("KERNELET_TEST=1")
@@ -96,7 +120,22 @@ def configure(path, archive):
     max_tasks = int(env.get("ASTER_MAX_TASKS") or 1024)
     if not 1 <= max_tasks <= 0xffffffff:
         sys.exit("invalid ASTER_MAX_TASKS")
-    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks} {initial}\n{line}\n")
+    ramdisk = int(env.get("ASTER_RAMDISK_MIB") or 0)
+    cid = int(env.get("ASTER_VSOCK_CID") or 0)
+    block = env.get("ASTER_BLOCK") or "-"
+    block_ro = int(env.get("ASTER_BLOCK_RO") or 0)
+    if block_ro not in (0, 1):
+        sys.exit("ASTER_BLOCK_RO must be 0 or 1")
+    if not 0 <= ramdisk <= 1024:
+        sys.exit("ASTER_RAMDISK_MIB must be between 0 and 1024")
+    if cid and not limits["VSOCK_FIRST_GUEST_CID"] <= cid < limits["VSOCK_CID_ANY"]:
+        sys.exit("ASTER_VSOCK_CID must be between 3 and 0xfffffffe (0 disables Vsock)")
+    if any(c.isspace() for c in block) or len(block.encode()) >= 4096:
+        sys.exit("ASTER_BLOCK must be a path without whitespace, shorter than 4096 bytes")
+    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks} {initial}\n{line}\n"
+                    f"{ramdisk} {cid} {block} {block_ro}\n")
+    (path.parent / "modules" / "order").write_text(
+        f"endovisor.ko vsock_spin_us={host_spin_us}\n")
     # The development container can run as a different UID from the checkout owner.
     checkout = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(
@@ -112,6 +151,7 @@ def configure(path, archive):
         "guest_memory_mib": mib,
         "guest_memory_initial_mib": initial,
         "max_tasks": max_tasks,
+        "typedio": {"ramdisk_mib": ramdisk, "vsock_cid": cid, "vsock_guest_spin": guest_spin == "1", "vsock_host_spin_us": host_spin_us, "block": block, "read_only": bool(block_ro)},
     }
     if not env.get("ASTER_INITRAMFS"):
         manifest["build_options"] = {
@@ -184,7 +224,7 @@ def run(config, log, timeout, qemu):
 
 
 if sys.argv[1:] == ["--help"]:
-    print('Usage: run-asterinas.py configure CONFIG ARCHIVE | run CONFIG SERIAL_LOG TIMEOUT QEMU [QEMU_ARGS...]\nConfigure and run the packaged Asterinas /init in a kernelet. Select the guest command with ASTER_COMMAND, AUTO_TEST or BENCHMARK.')
+    print('Usage: run-asterinas.py configure CONFIG ARCHIVE | run CONFIG SERIAL_LOG TIMEOUT QEMU [QEMU_ARGS...]\nConfigure writes CONFIG and its sibling modules/order. Configure and run the packaged Asterinas /init in a kernelet. Select the guest command with ASTER_COMMAND, AUTO_TEST or BENCHMARK. Set ASTER_VSOCK_SPIN=0 to disable guest spinning; ASTER_HOST_VSOCK_SPIN_US sets the host limit (default 20, 0 disables).')
     sys.exit(0)
 
 if sys.argv[1] == "configure":

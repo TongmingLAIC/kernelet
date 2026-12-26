@@ -307,7 +307,8 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                 crate::irq::enter(
                     || {
                         crate::timer::call_timer_callback_functions(samples);
-                        crate::irq::finish_tick();
+                        crate::irq::run_bottom_half(crate::irq::TIMER_VECTOR);
+                        crate::typed_io::run_cleanup();
                     },
                     privilege,
                 );
@@ -329,8 +330,26 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         if pending & abi::VIRQ_CONSOLE != 0 {
             crate::irq::enter(crate::console::notify_input, interrupted);
         }
-        if pending & (abi::VIRQ_KICK | abi::VIRQ_LINES) != 0 {
+        if pending & abi::VIRQ_LINES != 0 {
+            crate::irq::enter(
+                || {
+                    crate::irq::dispatch_lines();
+                    // A line callback may raise a softirq, as a completed
+                    // block request does. Run the bottom half now, as OSTD
+                    // does after every hardware interrupt, so that the work
+                    // does not wait for the next tick.
+                    crate::irq::run_bottom_half(crate::irq::DEVICE_LINE_VECTOR);
+                },
+                interrupted,
+            );
+        }
+        if pending & abi::VIRQ_KICK != 0 {
             // What a reschedule IPI means: look again at who should run.
+            // A device line is not such a request. A line callback that wakes
+            // a task goes through the scheduler, which asks for preemption
+            // itself when the woken task should run. Asking here as well
+            // would make a vCPU whose only runnable task was interrupted
+            // yield to its idle task and sleep until the next tick.
             crate::task::preempt::cpu_local::set_need_preempt();
         }
         end_dispatch(rec);

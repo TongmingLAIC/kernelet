@@ -199,6 +199,8 @@ dependencies = [
  "takeable",
  "tdx-guest",
  "time",
+ "typed-io",
+ "typed-io-protocols",
  "typeflags",
  "typeflags-util",
  "vostd",
@@ -1992,6 +1994,31 @@ dependencies = [
  "serde_spanned",
  "toml_datetime",
  "winnow",
+]
+
+[[package]]
+name = "typed-io"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.0",
+ "typed-io-derive",
+ "vostd",
+]
+
+[[package]]
+name = "typed-io-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "typed-io-protocols"
+version = "0.1.0"
+dependencies = [
+ "typed-io",
 ]
 
 [[package]]

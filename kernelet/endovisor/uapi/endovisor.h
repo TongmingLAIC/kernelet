@@ -27,6 +27,7 @@
 
 #include <linux/ioctl.h>
 #include <linux/types.h>
+#include "typedio_abi_generated.h"
 
 // The endovisor UAPI and the kernelet image ABI share this version.
 // Keep it at `0` throughout prototyping, even for incompatible changes.
@@ -239,34 +240,66 @@ struct klet_create {
 // and with `ESRCH` if the sandbox has been killed.
 #define KLET_GET_VCPU_EXEC_FD _IOW(KLET_IOC, 0x10, __u32)
 
-// The ioctl for attaching a virtio device backed by an open file.
+// The ioctl for attaching a TypedIO device to the sandbox.
 //
-// `type` selects the device type, and `fd` is a file the caller opened.
-// The endovisor takes its own reference to the file;
-// the caller may close `fd` afterwards.
-// Attaching is legal until the sandbox starts (`EBUSY` after).
+// `type` selects the device type.
+// The meaning of `fd`, `flags`, and the type-specific union field depends on it:
 //
-// The ioctl returns the device's index,
-// which the kernelet sees as the order of devices on its command line.
+// - `KLET_DEVICE_BLOCK` is a disk backed by `fd`, a regular file or a block device.
+//   `reserved` must be 0.
+//   The endovisor takes its own reference to the file;
+//   the caller may close `fd` afterwards.
+//   The file must be readable, and writable unless `flags` has `KLET_DEVICE_READONLY`.
+//   A writable disk's file must not be open for appending.
+//   With `O_DIRECT`, aligned requests bypass the host page cache.
+//   Other requests use buffered I/O, including on an `O_DIRECT` file.
+//   Every request aligned to 512-byte sectors is supported.
+// - `KLET_DEVICE_RAMDISK` is a disk backed by host memory, charged to the sandbox's control group.
+//   `fd` must be -1, and `ramdisk_bytes` is the size in bytes:
+//   a nonzero multiple of 512 that is at most 1 GiB.
+//   `flags` may have `KLET_DEVICE_READONLY`.
+// - `KLET_DEVICE_VSOCK` gives the kernelet a Vsock context.
+//   Only one Vsock attachment is allowed per sandbox (`EBUSY` for a second).
+//   `fd` must be -1, `flags` must be 0, and `vsock_cid` is the context ID,
+//   which is at least 3 and less than `U32_MAX`.
+//   The context reaches the other sandboxes' contexts and the host's, which is 2.
+//   Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
+// - `KLET_DEVICE_NET` is reserved.
+//
+// Attaching is legal until the sandbox starts or teardown begins (`EBUSY` after).
+// A sandbox's devices never change once it has started.
+//
+// The ioctl returns the device's index among the sandbox's attachments,
+// which the kernelet discovers in this order.
+//
+// It fails with `EINVAL` for a field that breaks the rules above,
+// with `EBADF` or `EACCES` for a file that cannot back a disk,
+// with `EROFS` for a writable disk on a read-only block device,
+// with `EADDRINUSE` for a context ID that a live sandbox has,
+// with `ENOSPC` if the attachment or host-wide Vsock context limit is reached,
+// with `ENOMEM` if memory or the control group's limit is exhausted,
+// and with `EOPNOTSUPP` for a reserved or unknown type.
 //
 // # Security
 //
 // The calling task must be in the sandbox's control group (`EPERM` otherwise).
-// The device is backed by a file the caller opened under its own permissions.
-//
-// # Implementation limits
-//
-// The endovisor has no devices, so this ioctl fails with `EOPNOTSUPP`.
+// A disk is backed by a file the caller opened under its own permissions.
 enum klet_device_type {
-	KLET_DEVICE_BLOCK = 1, // `fd`: a regular file or a block device
-	KLET_DEVICE_NET = 2, // `fd`: a TAP interface
+	KLET_DEVICE_BLOCK = TIO_DEVICE_BLOCK,
+	KLET_DEVICE_NET = TIO_DEVICE_NET,
+	KLET_DEVICE_RAMDISK = TIO_DEVICE_RAMDISK,
+	KLET_DEVICE_VSOCK = TIO_DEVICE_VSOCK,
 };
-#define KLET_DEVICE_READONLY 0x1
+#define KLET_DEVICE_READONLY TIO_DEVICE_READONLY
 struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	__u32 pad; // must be 0
+	union {
+		__u32 ramdisk_bytes; // `KLET_DEVICE_RAMDISK`: capacity in bytes
+		__u32 vsock_cid; // `KLET_DEVICE_VSOCK`: guest context ID
+		__u32 reserved; // `KLET_DEVICE_BLOCK`: must be zero
+	};
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 

@@ -1,6 +1,8 @@
 .PHONY: all build check render serve clean
 all: check build
 
+include typedio/abi.mk
+
 check: check-layout
 
 .PHONY: check-layout
@@ -324,7 +326,7 @@ module: $(PATCH_STAMP)
 endif
 module:
 	@test -n "$(DIR)" || { echo "usage: make module DIR=<dir>"; exit 2; }
-	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) modules
+	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) KLET_ROOT=$(CURDIR) modules
 
 stage-module: module
 	mkdir -p $(STAGE)/modules
@@ -345,24 +347,39 @@ CRATES_STAMP := $(BUILD)/crates.stamp
 CRATES_LOCK := Cargo.lock
 endif
 FETCH_STD    := -Zbuild-std=core,alloc,compiler_builtins --target $(RUST_TARGET)
+# The TypedIO workspace has its own lockfile, which every kernel's module build
+# and the lint read. tools/check-layout.py keeps its crate versions among the
+# root lockfile's, so a registry filled for Asterinas already satisfies it.
+TYPEDIO_CRATES_STAMP := $(BUILD)/typedio-crates.stamp
+TYPEDIO_MANIFEST := --manifest-path typedio/Cargo.toml
 
 .PHONY: crates
 crates:
 	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST)
 	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD)
-	@mkdir -p $(BUILD) && touch $(CRATES_STAMP)
+	cd $(CURDIR) && $(CARGO) fetch $(TYPEDIO_MANIFEST)
+	cd $(CURDIR) && $(CARGO) fetch $(TYPEDIO_MANIFEST) $(FETCH_STD)
+	@mkdir -p $(BUILD) && touch $(CRATES_STAMP) $(TYPEDIO_CRATES_STAMP)
 
-$(CRATES_STAMP): $(CRATES_LOCK)
+# $(1) is the workspace's --manifest-path argument, empty for this directory.
+define fetch-missing-crates
 	@cd $(CURDIR) && \
-	 if $(CARGO) fetch $(FETCH_MANIFEST) --offline >/dev/null 2>&1 && \
-	    $(CARGO) fetch $(FETCH_MANIFEST) --offline $(FETCH_STD) >/dev/null 2>&1; then \
+	 if $(CARGO) fetch $(1) --offline >/dev/null 2>&1 && \
+	    $(CARGO) fetch $(1) --offline $(FETCH_STD) >/dev/null 2>&1; then \
 	   echo "crates: every crate is in the local registry"; \
 	 else \
 	   echo "crates: downloading what the local registry lacks (once; needs the network)"; \
-	   $(CARGO) fetch $(FETCH_MANIFEST) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD) || \
+	   $(CARGO) fetch $(1) && $(CARGO) fetch $(1) $(FETCH_STD) || \
 	   { echo "crates: the download failed; run make crates where there is a network"; exit 1; }; \
 	 fi
 	@mkdir -p $(BUILD) && touch $@
+endef
+
+$(CRATES_STAMP): $(CRATES_LOCK)
+	$(call fetch-missing-crates,$(FETCH_MANIFEST))
+
+$(TYPEDIO_CRATES_STAMP): typedio/Cargo.lock
+	$(call fetch-missing-crates,$(TYPEDIO_MANIFEST))
 
 CLANG_FORMAT ?= clang-format
 .PHONY: check-format check-rust-format check-c-format clippy
@@ -370,6 +387,7 @@ check-format: check-rust-format check-c-format
 
 check-rust-format:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt --manifest-path typedio/Cargo.toml --all -- --check
 
 check-c-format: SHELL := /bin/bash
 check-c-format: .SHELLFLAGS := -eo pipefail -c
@@ -377,8 +395,22 @@ check-c-format:
 	git ls-files -z -- '*.c' '*.h' | xargs -0 -r $(CLANG_FORMAT) --dry-run --Werror
 
 ifndef POC_BUILD
-clippy:
+clippy: clippy-typedio
 	$(MAKE) -C poc clippy
+
+.PHONY: clippy-typedio
+clippy-typedio: $(TYPEDIO_CRATES_STAMP)
+	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed-io -p typed-io-derive --no-default-features -- -D warnings
+	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed-io-backends -- -D warnings
+	@# The lint also runs where no Linux tree is configured, and then without hardening flags.
+	@hardening=; if [ -f "$(CONFIG)" ]; then \
+	  hardening=$$(python3 tools/typedio-rustflags.py "$(CONFIG)") || exit $$?; fi; \
+	CARGO_TARGET_DIR=$(TYPEDIO_TARGET) RUSTFLAGS="$(TYPEDIO_FLAGS)$${hardening:+ $$hardening}" $(CARGO) clippy \
+	  --manifest-path typedio/Cargo.toml --offline -p typed-io-hostlib --target $(RUST_TARGET) \
+	  -Zbuild-std=core,alloc,compiler_builtins -- -D warnings
+	CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" $(CARGO) clippy \
+	  --manifest-path typedio/Cargo.toml --offline -p typed-io -p typed-io-protocols \
+	  --features image --target $(RUST_TARGET) $(KLET_BUILD_STD) -- -D warnings
 endif
 
 # vOSTD and the kernel proper form one self-contained PIE (`ET_DYN`) image.
@@ -423,8 +455,8 @@ endovisor-module: $(BZIMAGE)
 	@echo "endovisor.ko built; it carries no kernelet image"
 
 RT_SRC := endovisor/userspace
-SANDBOX_DEPS := $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
-RT_CC  := gcc -static -O2 -Wall -Wextra -I endovisor/uapi -I $(RT_SRC)
+SANDBOX_DEPS := $(TYPEDIO_HEADER) $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
+RT_CC  := gcc -static -O2 -Wall -Wextra -I $(TYPEDIO_INCLUDE) -I endovisor/uapi -I $(RT_SRC)
 
 # --- initramfs ----------------------------------------------------------
 
@@ -525,7 +557,7 @@ asterinas-test:
 	@! grep -Eq 'ASTER-TEST: FAIL|PORT FAIL|panicked at|Kernel panic|BUG:|Oops:' $(ASTER_SERIAL)
 	@rc=0; $(call CHECK_UNLOAD,$(ASTER_SERIAL)); exit $$rc
 
-$(BUILD)/launch-asterinas: tools/asterinas/launch-asterinas.c $(SANDBOX_DEPS)
+$(BUILD)/launch-asterinas: tools/asterinas/launch-asterinas.c tools/asterinas/launch-asterinas.h $(SANDBOX_DEPS)
 	mkdir -p $(BUILD)
 	$(RT_CC) -o $@ tools/asterinas/launch-asterinas.c $(RT_SRC)/sandbox.c -pthread
 
@@ -567,7 +599,17 @@ asterinas-initramfs:
 ifeq ($(strip $(ASTER_INITRAMFS)),)
 stage-asterinas-workload: asterinas-initramfs
 endif
+# ASTER_HOST_TEST selects the Vsock test/benchmark controller and stages the
+# ordinary launcher as /vsock-launch for it. ASTER_HOST_BENCH supplies its
+# /klet-vsock-bench peer binary. The default controller is launch-asterinas.
+# ASTER_BLOCK_IMAGE stages a disposable regular file as /typedio-block.img
+# for the Linux file-adapter regression. ASTER_BLOCK selects that guest path.
 # Pass workload values through the environment to preserve shell metacharacters in filters.
+stage-asterinas-workload: export ASTER_TYPEDIO_SELFTEST := $(ASTER_TYPEDIO_SELFTEST)
+stage-asterinas-workload: export ASTER_BLOCK := $(ASTER_BLOCK)
+stage-asterinas-workload: export ASTER_BLOCK_RO := $(ASTER_BLOCK_RO)
+stage-asterinas-workload: export ASTER_RAMDISK_MIB := $(ASTER_RAMDISK_MIB)
+stage-asterinas-workload: export ASTER_VSOCK_CID := $(ASTER_VSOCK_CID)
 stage-asterinas-workload: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
 stage-asterinas-workload: export ASTER_MEMORY_INITIAL_MIB := $(ASTER_MEMORY_INITIAL_MIB)
 stage-asterinas-workload:
@@ -575,8 +617,10 @@ stage-asterinas-workload:
 	+@flock "$(BUILD)/.native-components.lock" $(MAKE) \
 	  IMAGE="$(ASTER_NATIVE_STAGE)/asterinas.image" endovisor-module $(BUILD)/launch-asterinas image
 	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
-	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
-	cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	cp "$(or $(ASTER_HOST_TEST),$(BUILD)/launch-asterinas)" "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	$(if $(ASTER_HOST_TEST),cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/vsock-launch")
+	$(if $(ASTER_HOST_BENCH),cp "$(ASTER_HOST_BENCH)" "$(ASTER_NATIVE_STAGE)/klet-vsock-bench")
+	$(if $(ASTER_BLOCK_IMAGE),cp --sparse=always "$(ASTER_BLOCK_IMAGE)" "$(ASTER_NATIVE_STAGE)/typedio-block.img")
 	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
 	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
 	fi
@@ -584,7 +628,7 @@ stage-asterinas-workload:
 	python3 tools/asterinas/run-asterinas.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
 	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
-	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native'
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native $(if $(ASTER_HOST_TEST),vsock-launch) $(if $(ASTER_HOST_BENCH),klet-vsock-bench) $(if $(ASTER_BLOCK_IMAGE),typedio-block.img)'
 
 asterinas:
 	@mkdir -p "$(ASTER_NATIVE_RUN)"
@@ -728,3 +772,68 @@ $(RUNKL_COMMANDS): private export MANAGER := $(value MANAGER)
 $(RUNKL_COMMANDS): private export MANAGER_DAEMON := $(value MANAGER_DAEMON)
 $(RUNKL_COMMANDS):
 	@python3 runkl/tools/main.py $@
+
+# Cargo tracks Rust dependencies; the prebuilt object changes only on rebuild.
+TYPEDIO_TARGET := $(BUILD)/typedio-cargo
+TYPEDIO_ARCHIVE := $(TYPEDIO_TARGET)/x86_64-unknown-none/release/libtyped_io_hostlib.a
+TYPEDIO_FLAGS := -C relocation-model=static -C code-model=kernel -C no-redzone=y -C panic=abort -Zplt=yes
+.PHONY: typedio-cargo
+$(TYPEDIO_ARCHIVE): typedio-cargo $(CONFIG) $(TYPEDIO_CRATES_STAMP)
+	@hardening=$$(python3 tools/typedio-rustflags.py "$(CONFIG)") || exit $$?; \
+	CARGO_TARGET_DIR=$(TYPEDIO_TARGET) RUSTFLAGS="$(TYPEDIO_FLAGS)$${hardening:+ $$hardening}" $(CARGO) build \
+	  --manifest-path typedio/Cargo.toml --offline --release -p typed-io-hostlib \
+	  --target x86_64-unknown-none -Zbuild-std=core,alloc,compiler_builtins
+# Only tio_* entry points cross into C. Localize Rust runtime symbols so they
+# cannot collide with or resolve against another runtime linked by Linux.
+%/typedio_rust.o_prebuilt: $(TYPEDIO_ARCHIVE) $(MAKEFILE_LIST)
+	ld -r --whole-archive $< --no-whole-archive -o $@.tmp
+	nm --defined-only -g $@.tmp | awk '$$3 !~ /^tio_/ {print $$3}' > $@.localize
+	objcopy --localize-symbols=$@.localize $@.tmp $@
+	rm -f $@.tmp $@.localize
+endovisor-module: endovisor/typedio_rust.o_prebuilt
+# The endovisor links that object, and so does a staged copy of its sources.
+ifneq ($(wildcard $(DIR)/typedio.c),)
+module: $(DIR)/typedio_rust.o_prebuilt
+endif
+
+# Destructive TypedIO disk regression, with a preformatted guest filesystem.
+TYPEDIO_BLOCK_FIXTURES := $(BUILD)/typedio-block
+.PHONY: typedio-block-archive typedio-block-test
+$(TYPEDIO_BLOCK_FIXTURES)/ext2.img:
+	mkdir -p $(TYPEDIO_BLOCK_FIXTURES)
+	truncate -s 16M $@
+	mke2fs -q -F -t ext2 -b 4096 -I 128 -O filetype,sparse_super,large_file -E lazy_itable_init=0 $@
+
+typedio-block-archive: $(ASTER_FIXTURES)/typedio-block $(TYPEDIO_BLOCK_FIXTURES)/ext2.img $(GEN_INIT_CPIO)
+	printf '%s\n' 'dir /dev 0755 0 0' 'dir /mnt 0755 0 0' 'dir /proc 0555 0 0' \
+	  'file /init $(ASTER_FIXTURES)/typedio-block 0755 0 0' \
+	  'file /ext2.img $(TYPEDIO_BLOCK_FIXTURES)/ext2.img 0444 0 0' > $(TYPEDIO_BLOCK_FIXTURES)/guest.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_BLOCK_FIXTURES)/guest.list > $(TYPEDIO_BLOCK_FIXTURES)/guest.cpio
+
+typedio-block-test: export ASTER_BLOCK := $(ASTER_BLOCK)
+typedio-block-test: typedio-block-archive
+	+python3 test/integration/test-typedio-block.py --make '$(MAKE)' --build '$(BUILD)'
+
+# AF_VSOCK fixtures and benchmark tools share the same guest ABI as native Linux.
+TYPEDIO_VSOCK_FIXTURES := $(BUILD)/typedio-vsock
+.PHONY: typedio-vsock-archive typedio-vsock-test typedio-vsock-bench
+typedio-vsock-archive: $(GEN_INIT_CPIO)
+	$(MAKE) -C endovisor/userspace
+	mkdir -p $(TYPEDIO_VSOCK_FIXTURES)
+	printf '%s\n' 'dir /dev 0755 0 0' 'file /init $(BUILD)/vsock-tools/typedio-vsock-guest 0755 0 0' > $(TYPEDIO_VSOCK_FIXTURES)/guest.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_VSOCK_FIXTURES)/guest.list > $(TYPEDIO_VSOCK_FIXTURES)/guest.cpio
+
+typedio-vsock-test: typedio-vsock-archive
+	+python3 test/integration/test-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)'
+
+.PHONY: typedio-vsock-bench-archive
+typedio-vsock-bench-archive: $(GEN_INIT_CPIO)
+	$(MAKE) -C endovisor/userspace
+	mkdir -p $(TYPEDIO_VSOCK_FIXTURES)
+	printf '%s\n' 'dir /dev 0755 0 0' 'file /init $(BUILD)/vsock-tools/typedio-vsock-bench-guest 0755 0 0' \
+	  'file /vsock_bench $(BUILD)/vsock-tools/vsock_bench 0755 0 0' > $(TYPEDIO_VSOCK_FIXTURES)/bench.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_VSOCK_FIXTURES)/bench.list > $(TYPEDIO_VSOCK_FIXTURES)/bench.cpio
+
+typedio-vsock-bench: typedio-vsock-bench-archive
+	+python3 test/integration/bench-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)' --cpus '$(or $(SMP),1)' \
+	  $(if $(filter-out none,$(BENCHMARK)),--benchmark)

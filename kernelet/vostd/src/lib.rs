@@ -18,6 +18,7 @@
 #![expect(internal_features)]
 #![feature(
     alloc_error_handler,
+    allocator_ext,
     core_intrinsics,
     linkage,
     negative_impls,
@@ -53,6 +54,7 @@ pub mod sync;
 pub mod task;
 pub mod time;
 pub mod timer;
+pub mod typed_io;
 pub mod user;
 pub mod util;
 pub(crate) mod utils;

@@ -7,8 +7,11 @@ import fcntl
 import json
 import math
 import re
+import shlex
 import subprocess
+import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
@@ -17,15 +20,69 @@ from pathlib import Path
 KERNELET = Path(__file__).resolve().parents[2]
 BENCHMARKS = KERNELET.parent / "test/initramfs/src/benchmark"
 BLOCKLIST = KERNELET / "test/benchmark/benchmark-blocklist.yaml"
+FIO_RESULT_BEGIN = "FIO_RESULT_BEGIN"
+FIO_RESULT_END = "FIO_RESULT_END"
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 
 
+def fio_measurement(rule, serial):
+    """Reads one successful single-job FIO result as decimal MB/s.
+
+    This applies the checks of test/initramfs/src/benchmark/fio/common/parse_result.sh.
+    Keep a native Python parser so trend analysis needs neither jq nor temporary files.
+    """
+    direction = rule["direction"]
+    if direction not in ("read", "write"):
+        raise ValueError(f"invalid FIO result direction {direction!r}")
+    lines = [line.rstrip("\r") for line in serial.splitlines()]
+    if lines.count(FIO_RESULT_BEGIN) != 1 or lines.count(FIO_RESULT_END) != 1:
+        raise ValueError("expected exactly one complete FIO result block")
+    begin, end = lines.index(FIO_RESULT_BEGIN), lines.index(FIO_RESULT_END)
+    # The enclosing Linux kernel can print its own lines inside the block.
+    block = [line for line in lines[begin + 1:end] if not line.startswith("kernelet:")]
+    try:
+        report = json.loads("\n".join(block))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid FIO result block: {error}") from error
+    if not isinstance(report, dict):
+        raise ValueError("FIO result must be an object")
+    jobs = report.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) != 1 or not isinstance(jobs[0], dict):
+        raise ValueError("expected exactly one FIO job")
+    job = jobs[0]
+    if job.get("error") != 0:
+        raise ValueError("FIO job failed")
+    options, global_options, result = job.get("job options", {}), report.get("global options", {}), job.get(direction, {})
+    if not all(isinstance(value, dict) for value in (options, global_options, result)):
+        raise ValueError("malformed FIO job result")
+    configured = options.get("rw", global_options.get("rw"))
+    if configured != direction:
+        raise ValueError("FIO job direction does not match the result configuration")
+    rate = result.get("bw_bytes")
+    try:
+        finite = isinstance(rate, (int, float)) and math.isfinite(rate)
+    except OverflowError:
+        finite = False
+    if isinstance(rate, bool) or not finite or rate <= 0:
+        raise ValueError("FIO bandwidth must be a positive finite number")
+    return rate / 1000000, f"{direction} bw_bytes={rate}"
+
+
 def measurement(spec, serial):
+    rule = spec["result_extraction"]
+    parser = rule.get("parser", "text")
+    if parser == "fio_json":
+        return fio_measurement(rule, serial)
+    if parser != "text":
+        raise ValueError(f"unknown result parser {parser!r}")
+    return text_measurement(rule, spec["chart"]["unit"], serial)
+
+
+def text_measurement(rule, unit, serial):
     # lmdd and its shell label write separately. The enclosing Linux kernel
     # can print shutdown messages between the label and the guest's result.
     serial = re.sub(r"(?m)^((?:lmdd result|Simple syscall): )(?:kernelet:[^\n]*\n)+(?=[0-9])", r"\1", serial)
     lines = serial.splitlines()
-    rule = spec["result_extraction"]
     pattern = re.compile(rule["search_pattern"])
     matches = [line for line in lines if pattern.search(line)]
     occurrence = rule.get("nth_occurrence", 1)
@@ -35,7 +92,6 @@ def measurement(spec, serial):
     fields = line.split()
     column = rule["result_index"]
     field = fields[-1 if column == "NF" else int(column) - 1]
-    unit = spec["chart"]["unit"]
     # SQLite prints durations as e.g. "1.23s".
     number = field.removesuffix("s") if unit == "second" else field
     if not NUMBER.fullmatch(number) or not math.isfinite(float(number)):
@@ -77,12 +133,82 @@ def benchmark_settings(name, cpus):
     }
 
 
-def benchmark_command(name, cpus, run, serial):
+# The standalone comparators give their guest this disk as its first VirtIO block
+# device. Keep the options in step with test/initramfs/src/benchmark/bench_linux_and_aster.sh.
+TEST_DISK_DEVICE = (
+    "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,"
+    "disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,"
+    "discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
+)
+
+
+# The comparators use truncate -s 2G in test/initramfs/Makefile ($(EXT2_IMAGE)).
+TEST_DISK_SIZE_BYTES = 2 << 30
+
+
+def make_test_disk(image):
+    """Formats the ext2 volume that the guest's init script mounts at /ext2.
+
+    The disabled features are those of the comparators' disk
+    (prepare_fs in test/initramfs/src/benchmark/common/prepare_host.sh).
+    """
+    with image.open("wb") as file:
+        file.truncate(TEST_DISK_SIZE_BYTES)
+    subprocess.run(
+        ["mke2fs", "-q", "-F", "-O", "^ext_attr", "-O", "^resize_inode", "-O", "^dir_index", image],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+
+@contextmanager
+def test_disk(run):
+    """Creates a fresh workload volume and removes it even if setup fails."""
+    run.mkdir(parents=True, exist_ok=True)
+    disk = run / "ext2.img"
+    try:
+        make_test_disk(disk)
+        yield disk
+    finally:
+        disk.unlink(missing_ok=True)
+
+
+def test_disk_qemu_args(disk):
+    """Keeps the drive and its device together and escapes QEMU option commas."""
+    drive = "if=none,format=raw,id=x0,file=" + str(disk).replace(",", ",,")
+    return shlex.join(["-drive", drive, "-device", TEST_DISK_DEVICE])
+
+
+def validate_make_path(path):
+    # Other Make recipes interpolate these paths into double-quoted shell words.
+    if any(c in str(path) for c in '$`"\\\n\r'):
+        raise ValueError("benchmark paths cannot contain $, backticks, double quotes, backslashes or newlines")
+
+
+def benchmark_command(name, cpus, run, serial, disk):
+    for path in (run, serial, disk):
+        validate_make_path(path)
+    # The outer Linux kernel sees the disk as /dev/vda. The holder attaches it
+    # as a TypedIO Block device, which the kernelet also names /dev/vda.
     return [
         "make", "-s", "-C", str(KERNELET), "asterinas",
         "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}", f"SMP={cpus}",
         f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
+        "ASTER_BLOCK=/dev/vda",
+        f"QEMU_EXTRA={test_disk_qemu_args(disk)}",
     ]
+
+
+@contextmanager
+def benchmark_invocation(name, cpus, run, serial):
+    """Stages through safe aliases because Make/cpio paths have their own syntax."""
+    run.mkdir(parents=True, exist_ok=True)
+    serial.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="kernelet-bench-", dir="/tmp") as directory:
+        work = Path(directory)
+        (work / "run").symlink_to(run.resolve(), target_is_directory=True)
+        (work / "logs").symlink_to(serial.parent.resolve(), target_is_directory=True)
+        with test_disk(work / "run") as disk:
+            yield benchmark_command(name, cpus, work / "run", work / "logs" / serial.name, disk)
 
 
 def run_benchmark(name, directory, run):
@@ -100,9 +226,9 @@ def run_benchmark(name, directory, run):
     digest = run / "archive.sha256"
     digest.unlink(missing_ok=True)
     serial.unlink(missing_ok=True)
-    command = benchmark_command(name, cpus, run, serial)
-    with (run / "run.log").open("w") as log:
-        rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    with benchmark_invocation(name, cpus, run, serial) as command:
+        with (run / "run.log").open("w") as log:
+            rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
     record = {"status": "failed", **settings}
     if digest.exists():
         words = digest.read_text().split()
