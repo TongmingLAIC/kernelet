@@ -780,6 +780,13 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     assert_eq!(zero.avail(), 4);
     assert_eq!(mapped.atomic_load::<u32>(), Ok(0));
 
+    let (mut src, mut dst) = space.reader_writer(NEXT - 1, 1).unwrap();
+    dst.write_val(&0x5au8).unwrap();
+    assert_eq!(src.read_val::<u8>(), Ok(0x5a));
+    assert_eq!((src.remain(), dst.avail()), (0, 0));
+    assert_eq!(space.writer(NEXT - 1, 1).unwrap().fill_zeros(1), Ok(1));
+    assert_eq!(mapped.atomic_load::<u32>(), Ok(0));
+
     assert_eq!(
         word.atomic_compare_exchange(&mapped, 0u32, 1),
         Ok((0, true))
@@ -803,6 +810,21 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     assert_eq!(mapped.atomic_load::<u32>(), Ok(1));
     // One resolved write, five missing-page accesses and a write-protection fault.
     assert_eq!(stats().kernel_faults - before, 7);
+
+    // A one-byte copy or fill must leave the cursor in place on fault.
+    let (mut src, mut dst) = space.reader_writer(NEXT, 1).unwrap();
+    assert_eq!(src.read_val::<u8>(), Err(ostd::Error::PageFault));
+    assert_eq!(
+        LAST_FAULT.lock().take(),
+        Some((NEXT, PageFaultErrorCode::from_bits_truncate(0)))
+    );
+    assert_eq!(dst.write_val(&1u8), Err(ostd::Error::PageFault));
+    assert_eq!(dst.fill_zeros(1), Err((ostd::Error::PageFault, 0)));
+    assert_eq!(
+        LAST_FAULT.lock().take(),
+        Some((NEXT, PageFaultErrorCode::WRITE))
+    );
+    assert_eq!((src.remain(), dst.avail()), (1, 1));
 
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     assert_eq!(unmap_pages(space, PAGE, 1), 1);
