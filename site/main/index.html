@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kernelet · Benchmark summary</title>
     <link rel="stylesheet" href="style.css" />
-    <link rel="stylesheet" href="summary.css?v=mean" />
+    <link rel="stylesheet" href="summary.css?v=result-groups" />
   </head>
   <body>
     <header>
@@ -45,7 +45,7 @@
             <p>Separate geometric means · Linux VM = 1.00×</p>
             <div id="scores" class="scroll"></div>
             <p class="coverage-hint">
-              Select a suite name to inspect its score coverage.
+              Select a suite or subgroup to inspect its score coverage.
             </p>
           </div>
           <div class="card suites">
@@ -71,8 +71,8 @@
             <input
               id="search"
               type="search"
-              placeholder="Search workloads or metrics"
-              aria-label="Search workloads or metrics"
+              placeholder="Search groups, workloads or metrics"
+              aria-label="Search groups, workloads or metrics"
             />
           </div>
           <nav id="jumps" aria-label="Jump to a suite"></nav>
@@ -105,12 +105,18 @@
         separately; there is no combined score across suites.
       </p>
       <p>
-        The LMbench overall score includes all qualifying workloads. The two
-        additional means split them by whether the test uses files on /ext2.
-        This includes memory mapping, page faults, signal protection and
-        page-cache reads that use an ext2 file.
+        The LMbench ext2-related group includes every workload that uses
+        files on /ext2. For example, the page fault test maps an ext2 file
+        to measure page fault latency. The group also includes memory mapping,
+        signal protection and page-cache reads.
       </p>
       <p>
+        SQLite runs the same tests with the database on /ext2 (ext2) and
+        /tmp (ramfs). The ramfs label follows the benchmark name. gVisor
+        mounts /tmp as tmpfs.
+      </p>
+      <p>
+        The fio rows split file I/O on ext2 from direct I/O on a raw block device.
         Vsock and fio compare Kernelet, standalone Asterinas and Linux. Other suites
         also include gVisor. A metric counts when every participating system
         has a positive, finite result. The table includes partial results. Search and legend selections
@@ -129,7 +135,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=5");
+        await import("./summary.js?v=lmbench-label");
       }
     </script>
   </body>

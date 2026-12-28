@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=lmbench-groups";
+} from "./shared.js?v=lmbench-label";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -157,6 +157,7 @@ function render() {
             point.runtime,
             config.vcpus + " vCPU",
             config.memory_mib + " MiB",
+            config.disk_backend || config.ext2,
             config.outer_vcpus &&
               "outer VM: " +
                 config.outer_vcpus +
@@ -375,7 +376,7 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("../index.json?v=lmbench-groups");
+  const index = await read("../index.json?v=storage-labels");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();
