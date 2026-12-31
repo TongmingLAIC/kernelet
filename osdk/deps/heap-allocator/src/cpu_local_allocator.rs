@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::allocator::CommonSizeClass;
 use alloc::vec::Vec;
 use core::{alloc::Layout, ops::Deref};
+
 use ostd::{
     Error,
     cpu::{
@@ -12,6 +12,8 @@ use ostd::{
     prelude::*,
     sync::SpinLock,
 };
+
+use crate::allocator::CommonSizeClass;
 
 /// Allocator for dynamically-allocated CPU-local objects.
 struct CpuLocalAllocator<const ITEM_SIZE: usize> {
@@ -127,9 +129,11 @@ fn dealloc_cpu_local<T>(cpu_local: DynamicCpuLocal<T>) {
 
 #[cfg(ktest)]
 mod test {
-    use super::*;
     use core::{cmp::PartialEq, fmt::Debug};
+
     use ostd::util::id_set::Id;
+
+    use super::*;
 
     #[repr(align(2))]
     #[derive(Debug, PartialEq)]
@@ -170,5 +174,45 @@ mod test {
         alloc_dealloc_cpu_local(|cpu| Aligned8(cpu.as_usize() as u8));
         alloc_dealloc_cpu_local(|cpu| Aligned16(cpu.as_usize() as u8));
         alloc_dealloc_cpu_local(|cpu| Aligned32(cpu.as_usize() as u8));
+    }
+
+    #[ktest]
+    fn reuse_cpu_local_slot_after_drop() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use ostd::{
+            cpu::{all_cpus, num_cpus},
+            mm::PAGE_SIZE,
+        };
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Value(usize);
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Keep the first chunk full so the last allocation needs a second one.
+        let first = (0..PAGE_SIZE / size_of::<Value>())
+            .map(|_| alloc_cpu_local(|cpu| Value(cpu.as_usize())).unwrap())
+            .collect::<Vec<_>>();
+        let slot = alloc_cpu_local(|cpu| Value(cpu.as_usize())).unwrap();
+        let addr = core::ptr::from_ref(slot.get_on_cpu(CpuId::bsp()));
+        drop(slot);
+        assert_eq!(DROPS.load(Ordering::Relaxed), num_cpus());
+
+        let reused = alloc_cpu_local(|cpu| Value(cpu.as_usize() + 1)).unwrap();
+        assert_eq!(core::ptr::from_ref(reused.get_on_cpu(CpuId::bsp())), addr);
+        for cpu in all_cpus() {
+            assert_eq!(first[0].get_on_cpu(cpu).0, cpu.as_usize());
+            assert_eq!(reused.get_on_cpu(cpu).0, cpu.as_usize() + 1);
+        }
+        drop(reused);
+        let count = first.len() + 2;
+        drop(first);
+        assert_eq!(DROPS.load(Ordering::Relaxed), count * num_cpus());
     }
 }

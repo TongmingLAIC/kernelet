@@ -32,6 +32,8 @@ use crate::{
 /// dropping it directly will cause a panic.
 pub struct DynamicStorage<T>(NonNull<T>);
 
+// SAFETY: Each initialized slot has the same offset in every CPU's page.
+// The owning chunk keeps the entire segment alive until deallocation.
 unsafe impl<T> AnyStorage<T> for DynamicStorage<T> {
     fn get_ptr_on_current(&self, guard: &DisabledLocalIrqGuard) -> *const T {
         self.get_ptr_on_target(guard.current_cpu())
@@ -117,7 +119,7 @@ impl<T> CpuLocal<T, DynamicStorage<T>> {
 
 const CHUNK_SIZE: usize = PAGE_SIZE;
 
-/// Footer metadata to describe a `SSTable`.
+/// Marks frames reserved for CPU-local slots.
 #[derive(Clone, Copy, Debug)]
 struct DynCpuLocalMeta;
 crate::impl_frame_meta_for!(DynCpuLocalMeta);
@@ -183,12 +185,9 @@ impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
     /// within the chunk.
     ///
     /// Returns `None` if the object does not belong to the chunk.
-    fn get_item_index<T>(&mut self, cpu_local: &CpuLocal<T, DynamicStorage<T>>) -> Option<usize> {
-        let vaddr = cpu_local.storage.0.as_ptr() as Vaddr;
-        let start_vaddr = self.start_vaddr();
-
-        let offset = vaddr.checked_sub(start_vaddr)?;
-        if offset > CHUNK_SIZE {
+    fn get_item_index(&self, vaddr: Vaddr) -> Option<usize> {
+        let offset = vaddr.checked_sub(self.start_vaddr())?;
+        if offset >= CHUNK_SIZE {
             return None;
         }
 
@@ -204,7 +203,8 @@ impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
         &mut self,
         mut cpu_local: CpuLocal<T, DynamicStorage<T>>,
     ) -> Result<(), CpuLocal<T, DynamicStorage<T>>> {
-        let Some(index) = self.get_item_index(&cpu_local) else {
+        let vaddr = cpu_local.storage.0.as_ptr() as Vaddr;
+        let Some(index) = self.get_item_index(vaddr) else {
             return Err(cpu_local);
         };
 
@@ -253,5 +253,24 @@ impl<const ITEM_SIZE: usize> Drop for DynCpuLocalChunk<ITEM_SIZE> {
             // Leak the `segment` and panic.
             panic!("Dropping `DynCpuLocalChunk` while some CPU-local objects are still alive");
         }
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd_macros::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn chunk_excludes_next_page() {
+        let chunk = DynCpuLocalChunk::<8>::new().unwrap();
+        let start = chunk.start_vaddr();
+        assert_eq!(chunk.get_item_index(start), Some(0));
+        assert_eq!(
+            chunk.get_item_index(start + CHUNK_SIZE - 8),
+            Some(CHUNK_SIZE / 8 - 1)
+        );
+        assert_eq!(chunk.get_item_index(start + CHUNK_SIZE), None);
     }
 }
