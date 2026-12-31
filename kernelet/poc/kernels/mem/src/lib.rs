@@ -55,7 +55,7 @@ use ostd::{
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
-    cpu::{CpuId, PinCurrentCpu, num_cpus},
+    cpu::{self, CpuId, PinCurrentCpu, num_cpus},
     klet::{self, MemStats},
     mm::{
         CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite, FrameAllocOptions, HasPaddr,
@@ -974,12 +974,9 @@ fn check_grant() {
 }
 
 fn check_dynamic_cpu_local() {
-    use ostd::cpu::{all_cpus, local::DynCpuLocalChunk};
-
     let owners = Arc::new(());
-    let mut chunk = DynCpuLocalChunk::<16>::new().unwrap();
-    let slots = chunk.alloc(&mut |cpu| (cpu, owners.clone())).unwrap();
-    for cpu in all_cpus() {
+    let slots = ostd::alloc_cpu_local(|cpu| (cpu, owners.clone())).unwrap();
+    for cpu in cpu::all_cpus() {
         assert_eq!(slots.get_on_cpu(cpu).0, cpu);
     }
     let addr = {
@@ -988,19 +985,18 @@ fn check_dynamic_cpu_local() {
         assert!(core::ptr::eq(local, slots.get_on_cpu(guard.current_cpu())));
         core::ptr::from_ref(local).addr()
     };
-    assert_eq!(Arc::strong_count(&owners), num_cpus() + 1);
-    chunk.try_dealloc(slots).unwrap();
+    assert_eq!(Arc::strong_count(&owners), cpu::num_cpus() + 1);
+    drop(slots);
     assert_eq!(Arc::strong_count(&owners), 1);
 
-    let reused = chunk.alloc(&mut |cpu| cpu.as_usize() + 1).unwrap();
+    let reused = ostd::alloc_cpu_local(|cpu| [cpu.as_usize() + 1; 2]).unwrap();
     {
         let guard = ostd::irq::disable_local();
         let local = reused.get_with(&guard);
         assert_eq!(core::ptr::from_ref(local).addr(), addr);
-        assert_eq!(*local, guard.current_cpu().as_usize() + 1);
+        assert_eq!(*local, [guard.current_cpu().as_usize() + 1; 2]);
     }
-    chunk.try_dealloc(reused).unwrap();
-    assert!(chunk.is_empty());
+    drop(reused);
     println!(
         "MEM-CHECK ok dynamic CPU-local slots on {:?}",
         CpuId::current_racy()
@@ -1856,6 +1852,69 @@ fn free_when_requested<T: HasPaddr + HasSize>(block: T, free_fn: impl FnOnce(T))
     RETURNED_PAGES.store(pages, Ordering::Release);
 }
 
+// Exhaust the slab slots that would serve one more allocation of this layout.
+// All grant pages are already in use, so a new slab cannot be allocated.
+fn drain_slots<T>(held: &mut Vec<Vec<T>>, count: usize) {
+    loop {
+        let mut slots = Vec::new();
+        if slots.try_reserve(count).is_err() {
+            return;
+        }
+        assert!(held.len() < held.capacity());
+        held.push(slots);
+    }
+}
+
+fn check_cpu_local_pressure() {
+    use ostd::cpu::local::DynCpuLocalChunk;
+
+    const ITEM_SIZE: usize = size_of::<usize>();
+    type Chunk = DynCpuLocalChunk<ITEM_SIZE>;
+
+    let total = allocator::total_frames();
+    let options = FrameAllocOptions::new();
+    let mut held = Vec::with_capacity(total);
+    let mut lists = Vec::<Vec<Chunk>>::with_capacity(total);
+    let mut bitmaps = Vec::<Vec<usize>>::with_capacity(total);
+    let chunk = Chunk::new().unwrap();
+    while let Ok(frame) = options.alloc_frame() {
+        held.push(frame);
+    }
+    assert_eq!(allocator::frames_in_use(), total);
+
+    // Leave exactly enough memory for a chunk and its bitmap.
+    // Growing the empty chunk list must fail and return both allocations.
+    drain_slots(&mut lists, 1);
+    drop(chunk);
+    assert!(matches!(
+        ostd::alloc_cpu_local(|_| -> usize { panic!("unexpected initialization") }),
+        Err(ostd::Error::NoMemory)
+    ));
+
+    drop(Chunk::new().unwrap());
+
+    // The segment is available, but no memory remains for its bitmap.
+    let segment = options.alloc_segment(cpu::num_cpus()).unwrap();
+    let words = (PAGE_SIZE / ITEM_SIZE).div_ceil(usize::BITS as usize);
+    drain_slots(&mut bitmaps, words);
+    drop(segment);
+    assert!(matches!(Chunk::new(), Err(ostd::Error::NoMemory)));
+    let segment = options.alloc_segment(cpu::num_cpus()).unwrap();
+
+    // Leave only isolated free pages while the other vCPU waits.
+    held.retain(|frame| (frame.paddr() / PAGE_SIZE).is_multiple_of(2));
+    assert!(total - allocator::frames_in_use() >= cpu::num_cpus());
+    assert!(options.alloc_segment(cpu::num_cpus()).is_err());
+    assert!(matches!(
+        ostd::alloc_cpu_local(|_| -> usize { panic!("unexpected initialization") }),
+        Err(ostd::Error::NoMemory)
+    ));
+    drop(segment);
+    drop(held);
+    drop(ostd::alloc_cpu_local(|_| 0usize).unwrap());
+    println!("MEM-CHECK ok CPU-local allocation under pressure");
+}
+
 fn check_remote_free() {
     let total = allocator::total_frames();
     let mut held = Vec::with_capacity(total);
@@ -1930,6 +1989,7 @@ fn release_remote_frames() {
 /// sleeping in `vm_alloc_page_tables` (E8.2), then exits a process under a copy (E11).
 fn conc_a() {
     check_remote_free();
+    check_cpu_local_pressure();
     let dur = arg_u64("dur", 3000);
     let space = s_space();
     space.activate(&ostd::irq::disable_local());

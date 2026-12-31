@@ -2,7 +2,9 @@
 
 This kernel exercises vOSTD's `VmSpace`. Linux allocates an address space without VMAs and supplies the page tables. vOSTD writes the leaf entries. The kernel follows Asterinas's memory operations. Fault-around maps a 64 KiB window under one cursor, fork copies mappings with a cursor loop, and protection changes use a `protect_next` loop followed by one flush. `ostd::klet` supplies counters for faults, service calls and range-lock waits, plus a test hook that makes `vm_alloc_page_tables` sleep in the host.
 
-Both `func` and `conc` check dynamic CPU-local storage. They compare the guarded local slot with a lookup by vCPU ID, read every vCPU’s initial value, count the released references and reuse the slot for a different type. The check runs on vCPU 0 in `func` and vCPU 1 in `conc`.
+Both `func` and `conc` check dynamic CPU-local storage through the global allocator. They compare the guarded local slot with a lookup by vCPU ID, read every vCPU’s initial value, count the released references and reuse the slot for a different type. The check runs on vCPU 0 in `func` and vCPU 1 in `conc`.
+
+In `conc`, vCPU 0 also exhausts the grant and the heap slots used for the chunk list and bitmap. It checks that allocation failures skip initialization and release the reserved pages. It then frees alternate pages, checks that a two-page chunk cannot be allocated, and retries after releasing the remaining frames.
 
 The `func` scenario starts with `check_grant`. It checks that the 4 MiB grant leaves 1,008 usable pages after reserving frame metadata, verifies contiguous segments and frame references, and checks that a failed heap reallocation preserves the original buffer. It then exhausts the grant, unmaps tenant pages and checks that the heap can reuse the released pages.
 
