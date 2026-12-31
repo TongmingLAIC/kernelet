@@ -16,7 +16,7 @@ use-default-preprocessors = false
 "/typedio/implementation-plan.html" = "typedio/implementation-status.html"
 
 [output.html]
-site-url = "/kernelet/"
+site-url = "/kernelet-prototype/"
 additional-css = ["assets/book.css"]
 additional-js = ["assets/mermaid.min.js", "assets/mermaid-init.js"]
 

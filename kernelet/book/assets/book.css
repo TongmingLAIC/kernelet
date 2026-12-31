@@ -17,3 +17,12 @@
 /* Leave room for the lookup paths alongside the four timing columns. */
 .content .vcpu-layouts :is(th, td) { padding: 0.15em 0.4em; }
 .content .vcpu-layouts th:first-child { width: 35%; }
+
+/* Show only top-level sections in the current page's sidebar outline. */
+.on-this-page > ol ol {
+    display: none;
+}
+
+.on-this-page > ol > .header-item:has(ol .current-header) > .chapter-link-wrapper > .header-in-summary {
+    color: var(--sidebar-active);
+}
