@@ -3,49 +3,59 @@
 //! CPU-local storage for virtual CPUs.
 //!
 //! Each carrier holds a relocated copy of the static cell template.
-//! Dynamic cells and objects supporting remote access retain indexed slots.
+//! Static objects use indexed slots. Dynamic objects share OSTD's page layout.
 
-use core::{any::TypeId, cell::UnsafeCell};
+#[path = "../../../../ostd/src/cpu/local/dyn_cpu_local.rs"]
+mod dyn_cpu_local;
+#[path = "../../../../ostd/src/cpu/local/storage.rs"]
+mod storage;
 
-use super::{CpuId, MAX_CPUS};
+use core::{any::TypeId, cell::UnsafeCell, marker::PhantomData};
+
+pub use dyn_cpu_local::DynCpuLocalChunk;
+pub use storage::{AnyStorage, DynamicCpuLocal};
+
+use super::{CpuId, MAX_CPUS, PinCurrentCpu};
 use crate::util::id_set::Id;
 
-/// One independently initialized value per virtual CPU.
-/// A local IRQ guard permits borrowing the current slot. When `T: Sync`,
-/// callers can also borrow another CPU's slot with [`Self::get_on_cpu`].
-pub struct CpuLocal<T> {
-    slots: UnsafeCell<[T; MAX_CPUS]>,
-}
-
-// SAFETY: A local borrow pins the caller to the owning vCPU. Other vCPUs
-// may borrow the slot only when T is Sync.
-unsafe impl<T: Send> Sync for CpuLocal<T> {}
-
-impl<T> CpuLocal<T> {
-    /// Creates the variable from an array of per-vCPU initial values.
-    pub const fn new(slots: [T; MAX_CPUS]) -> Self {
-        Self {
-            slots: UnsafeCell::new(slots),
-        }
-    }
-
-    /// Returns this virtual CPU's copy.
-    pub fn get_with<'a>(&'a self, guard: &'a crate::irq::DisabledLocalIrqGuard) -> &'a T {
-        let index = super::PinCurrentCpu::current_cpu(guard).as_usize();
-        // SAFETY: The guard pins the caller to this slot's vCPU. Concurrent
-        // remote borrows require T: Sync and are also shared references.
-        unsafe { &(*self.slots.get())[index] }
-    }
-}
+/// A CPU-local object with indexed storage by default.
+pub type CpuLocal<T, S = StaticStorage<T>> = storage::CpuLocal<T, S>;
 
 /// A statically allocated per-vCPU variable.
 pub type StaticCpuLocal<T> = CpuLocal<T>;
 
-impl<T: Sync> CpuLocal<T> {
-    /// Borrows a slot that can safely be shared across CPUs.
-    pub fn get_on_cpu(&self, cpu: CpuId) -> &T {
-        // SAFETY: the CPU ID is in bounds and T permits shared access.
-        unsafe { &(*self.slots.get())[cpu.as_usize()] }
+/// One independently initialized value per possible vCPU.
+pub struct StaticStorage<T>([T; MAX_CPUS]);
+
+// SAFETY: Every vCPU ID indexes an initialized element of the fixed array.
+// Local access selects the vCPU pinned by the caller's guard.
+unsafe impl<T> AnyStorage<T> for StaticStorage<T> {
+    fn get_ptr_on_current(&self, guard: &crate::irq::DisabledLocalIrqGuard) -> *const T {
+        self.get_ptr_on_target(guard.current_cpu())
+    }
+
+    fn get_ptr_on_target(&self, cpu: CpuId) -> *const T {
+        &self.0[cpu.as_usize()]
+    }
+}
+
+impl<T> StaticCpuLocal<T> {
+    /// Creates the variable from an array of per-vCPU initial values.
+    pub const fn new(slots: [T; MAX_CPUS]) -> Self {
+        Self {
+            storage: StaticStorage(slots),
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<T, S: AnyStorage<T>> CpuLocal<T, S> {
+    /// Borrows the current vCPU's slot while local interrupts are disabled.
+    pub fn get_with<'a>(&'a self, guard: &'a crate::irq::DisabledLocalIrqGuard) -> &'a T {
+        let ptr = self.storage.get_ptr_on_current(guard);
+        // SAFETY: The guard pins the caller to the owning vCPU and excludes
+        // interrupts. Concurrent remote borrows require `T: Sync`.
+        unsafe { &*ptr }
     }
 }
 

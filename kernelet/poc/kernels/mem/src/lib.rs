@@ -973,6 +973,40 @@ fn check_grant() {
     check_unmap_at_exhaustion(&options, total);
 }
 
+fn check_dynamic_cpu_local() {
+    use ostd::cpu::{all_cpus, local::DynCpuLocalChunk};
+
+    let owners = Arc::new(());
+    let mut chunk = DynCpuLocalChunk::<16>::new().unwrap();
+    let slots = chunk.alloc(&mut |cpu| (cpu, owners.clone())).unwrap();
+    for cpu in all_cpus() {
+        assert_eq!(slots.get_on_cpu(cpu).0, cpu);
+    }
+    let addr = {
+        let guard = ostd::irq::disable_local();
+        let local = slots.get_with(&guard);
+        assert!(core::ptr::eq(local, slots.get_on_cpu(guard.current_cpu())));
+        core::ptr::from_ref(local).addr()
+    };
+    assert_eq!(Arc::strong_count(&owners), num_cpus() + 1);
+    chunk.try_dealloc(slots).unwrap();
+    assert_eq!(Arc::strong_count(&owners), 1);
+
+    let reused = chunk.alloc(&mut |cpu| cpu.as_usize() + 1).unwrap();
+    {
+        let guard = ostd::irq::disable_local();
+        let local = reused.get_with(&guard);
+        assert_eq!(core::ptr::from_ref(local).addr(), addr);
+        assert_eq!(*local, guard.current_cpu().as_usize() + 1);
+    }
+    chunk.try_dealloc(reused).unwrap();
+    assert!(chunk.is_empty());
+    println!(
+        "MEM-CHECK ok dynamic CPU-local slots on {:?}",
+        CpuId::current_racy()
+    );
+}
+
 fn check_frame_references(options: &FrameAllocOptions) {
     use ostd::mm::Frame;
 
@@ -1050,6 +1084,7 @@ fn check_unmap_at_exhaustion(options: &FrameAllocOptions, total: usize) {
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
     check_grant();
+    check_dynamic_cpu_local();
     // No space is active yet. Only the cursor has a target to flush.
     {
         let space = VmSpace::new();
@@ -2209,6 +2244,7 @@ fn conc_b() {
     release_remote_frames();
 
     wait_phase(1);
+    check_dynamic_cpu_local();
     let mut buf = vec![0u8; PAGE_SIZE];
     let (mut whole, mut partial, mut absent, mut bad) = (0, 0, 0, 0);
     while !STOP.load(Ordering::Acquire) {

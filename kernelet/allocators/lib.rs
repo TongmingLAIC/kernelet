@@ -19,7 +19,7 @@ mod allocator;
 mod cache;
 #[path = "../../osdk/deps/frame-allocator/src/chunk.rs"]
 mod chunk;
-#[path = "../asterinas/cpu_local_allocator.rs"]
+#[path = "../../osdk/deps/heap-allocator/src/cpu_local_allocator.rs"]
 mod cpu_local_allocator;
 mod grant;
 #[path = "../../osdk/deps/frame-allocator/src/pools/mod.rs"]
