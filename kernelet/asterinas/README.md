@@ -1,8 +1,8 @@
 # Asterinas kernelet port
 
-With the `kernelet` Cargo feature enabled, the Asterinas kernel and the [Kernelet allocators](../allocators/README.md) include the Rust modules in this directory. For example, the [TTY subsystem](../../kernel/core/src/device/tty/mod.rs) uses [`console.rs`](console.rs) to connect the guest serial TTY to the endovisor console through vOSTD.
+With the `kernelet` Cargo feature enabled, the Asterinas kernel includes the Rust modules in this directory. For example, the [TTY subsystem](../../kernel/core/src/device/tty/mod.rs) uses [`console.rs`](console.rs) to connect the guest serial TTY to the endovisor console through vOSTD.
 
-[`aster-core`](../../kernel/core/src/vm/mod.rs) registers the OSDK frame and heap allocators. [`memory.rs`](memory.rs) reports the sandbox capacity after reserving frame metadata. Current and peak usage include heap pages. The `Slab` field in `/proc/meminfo` counts the pages committed to slab caches. [`cpu_local_allocator.rs`](cpu_local_allocator.rs) supplies dynamically allocated per-vCPU storage.
+[`aster-core`](../../kernel/core/src/vm/mod.rs) registers the OSDK frame and heap allocators. [`memory.rs`](memory.rs) reports the sandbox capacity after reserving frame metadata. Current and peak usage include heap pages. The `Slab` field in `/proc/meminfo` counts the pages committed to slab caches. The [Kernelet allocators](../allocators/README.md) also supply dynamically allocated per-vCPU storage.
 
 The other modules handle guest wall-clock calibration and initramfs unpacking.
 

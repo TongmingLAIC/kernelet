@@ -40,7 +40,7 @@ Never on its own: the top-level `make image` builds it together with one kernel 
 | `src/arch/task/mod.rs`, `src/arch/task/switch.S` | x86-64 task context and context-switch assembly shared with OSTD | [Two stacks], [Tasks and virtual CPUs] |
 | `src/boot/mod.rs` | the boot information: the sandbox's command line | [Kernelet ABI] |
 | `src/boot/smp.rs` | starting the other virtual CPUs with `vcpu_boot` | [Tasks and virtual CPUs] |
-| `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, indexed CPU-local objects and the carrier-local `cpu_local_cell!` template | [Tasks and virtual CPUs] |
+| `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, static and dynamic CPU-local objects and the carrier-local `cpu_local_cell!` template | [Tasks and virtual CPUs] |
 | `src/irq/mod.rs` | `disable_local` and `DisabledLocalIrqGuard`; interrupt or task level | [Virtual interrupts] |
 | `src/sync/spin.rs` | OSTD's spin lock, telling the host after a long spin; `r2`, guest spin-lock tracking for idle, user entry and deferred teardown | [Processor sharing], [vOSTD memory management] |
 | `src/sync/wait.rs` | wait queues shared with OSTD through a relative symbolic link | [Tasks and virtual CPUs] |

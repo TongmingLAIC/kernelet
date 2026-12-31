@@ -5,8 +5,8 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-pub use kernelet_allocators::FrameAllocator;
 use kernelet_allocators::HeapAllocator;
+pub use kernelet_allocators::{FrameAllocator, alloc_cpu_local};
 pub use ostd::*;
 
 #[ostd::global_frame_allocator]

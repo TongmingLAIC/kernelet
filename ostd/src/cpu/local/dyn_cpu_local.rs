@@ -2,36 +2,32 @@
 
 //! Dynamically-allocated CPU-local objects.
 
-use core::{marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
+use alloc::vec::Vec;
+use core::{marker::PhantomData, mem::ManuallyDrop, ops::Range, ptr::NonNull};
 
-use bitvec::prelude::{BitVec, bitvec};
+use bitvec::prelude::BitVec;
 
 use super::{AnyStorage, CpuLocal};
 use crate::{
-    Result,
+    Error, Result,
     cpu::{CpuId, PinCurrentCpu, all_cpus, num_cpus},
     irq::DisabledLocalIrqGuard,
     mm::{FrameAllocOptions, HasPaddr, PAGE_SIZE, Segment, Vaddr, paddr_to_vaddr},
     util::id_set::Id,
 };
 
-/// A dynamically-allocated storage for a CPU-local variable of type `T`.
+/// Storage for a dynamically allocated CPU-local variable of type `T`.
 ///
-/// Such a CPU-local storage should be allocated and deallocated by
-/// [`DynCpuLocalChunk`], not directly. Dropping it without deallocation
-/// will cause panic.
-///
-/// When dropping a `CpuLocal<T, DynamicStorage<T>>`, we have no way to know
-/// which `DynCpuLocalChunk` the CPU-local object was originally allocated
-/// from. Therefore, we rely on the user to correctly manage the corresponding
-/// `DynCpuLocalChunk`, ensuring that both allocation and deallocation of
-/// `CpuLocal<T, DynamicStorage<T>>` occur within the same chunk.
-///
-/// To properly deallocate the CPU-local object, the user must explicitly call
-/// the appropriate `DynCpuLocalChunk`'s `try_dealloc<T>()`. Otherwise,
-/// dropping it directly will cause a panic.
+/// Return the handle to its owning [`DynCpuLocalChunk`] with
+/// [`DynCpuLocalChunk::try_dealloc`].
+/// Allocators that need to run destructors outside a lock can instead
+/// call [`CpuLocal::drop_values`] and return the slot with
+/// [`DynCpuLocalChunk::try_release`].
+/// Dropping the handle directly panics because it cannot identify its owner.
 pub struct DynamicStorage<T>(NonNull<T>);
 
+// SAFETY: Each initialized slot has the same offset in every CPU's page.
+// The owning chunk keeps the entire segment alive until deallocation.
 unsafe impl<T> AnyStorage<T> for DynamicStorage<T> {
     fn get_ptr_on_current(&self, guard: &DisabledLocalIrqGuard) -> *const T {
         self.get_ptr_on_target(guard.current_cpu())
@@ -73,51 +69,99 @@ impl<T: Sync + alloc::fmt::Debug + 'static> alloc::fmt::Debug for CpuLocal<T, Dy
     }
 }
 
-impl<T> CpuLocal<T, DynamicStorage<T>> {
-    /// Creates a new dynamically-allocated CPU-local object, and
-    /// initializes it with `init_values`.
+/// An exclusive reservation for one uninitialized value per CPU.
+///
+/// The chunk remains occupied until the reservation is returned.
+/// This lets allocators release their lock while running user code.
+#[must_use = "initialize the slot or return it to its chunk"]
+pub struct DynCpuLocalSlot<T> {
+    storage: ManuallyDrop<DynamicStorage<T>>,
+}
+
+// Keep the slot reserved until every initialized value has been dropped,
+// even if an initializer or a destructor unwinds.
+struct SlotGuard<T, F: FnMut(DynCpuLocalSlot<T>)> {
+    slot: Option<DynCpuLocalSlot<T>>,
+    live: Range<u32>,
+    release: F,
+}
+
+impl<T, F: FnMut(DynCpuLocalSlot<T>)> SlotGuard<T, F> {
+    fn drop_remaining(&mut self) {
+        let storage = &mut self.slot.as_mut().unwrap().storage;
+        // Advance before calling the destructor so unwinding skips this value.
+        for id in self.live.by_ref() {
+            // SAFETY: The guard exclusively owns the initialized range.
+            // Each CPU leaves that range exactly once.
+            unsafe {
+                storage
+                    .get_mut_ptr_on_target(CpuId::new(id))
+                    .drop_in_place()
+            };
+        }
+    }
+}
+
+impl<T, F: FnMut(DynCpuLocalSlot<T>)> Drop for SlotGuard<T, F> {
+    fn drop(&mut self) {
+        if self.slot.is_some() {
+            self.drop_remaining();
+            (self.release)(self.slot.take().unwrap());
+        }
+    }
+}
+
+impl<T> DynCpuLocalSlot<T> {
+    /// Initializes the reserved slot on every CPU.
     ///
-    /// The given `ptr` points to the variable located on the BSP.
-    ///
-    /// Please do not call this function directly. Instead, use
-    /// [`DynCpuLocalChunk::alloc`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that
-    ///  - the new per-CPU object belongs to an existing
-    ///    [`DynCpuLocalChunk`], and does not overlap with any
-    ///    existing CPU-local object;
-    ///  - the `ITEM_SIZE` of the [`DynCpuLocalChunk`] satisfies
-    ///    the layout requirement of `T`.
-    unsafe fn __new_dynamic(ptr: *mut T, init_values: &mut impl FnMut(CpuId) -> T) -> Self {
-        let mut storage = DynamicStorage(NonNull::new(ptr).unwrap());
+    /// If the initializer unwinds, drops the initialized prefix and calls
+    /// `release` to return the slot to its owning chunk.
+    pub fn init(
+        self,
+        init: &mut impl FnMut(CpuId) -> T,
+        release: impl FnMut(Self),
+    ) -> CpuLocal<T, DynamicStorage<T>> {
+        let mut guard = SlotGuard {
+            slot: Some(self),
+            live: 0..0,
+            release,
+        };
+        let storage = &mut guard.slot.as_mut().unwrap().storage;
         for cpu in all_cpus() {
             let ptr = storage.get_mut_ptr_on_target(cpu);
-            // SAFETY:
-            //  - `ptr` is valid for writes, because:
-            //    - The `DynCpuLocalChunk` slot is non-null and dereferenceable.
-            //    - This initialization occurs before any other code can access
-            //      the memory. References to the data may only be created
-            //      after `Self` is created, ensuring exclusive access by the
-            //      current task.
-            //  - `ptr` is properly aligned, as the caller guarantees that the
-            //    layout requirement is satisfied.
-            unsafe {
-                core::ptr::write(ptr, init_values(cpu));
-            }
+            // SAFETY: The reservation exclusively owns each slot.
+            // The chunk checked the size and alignment of `T` before reserving it.
+            unsafe { ptr.write(init(cpu)) };
+            guard.live.end += 1;
         }
 
-        Self {
-            storage,
+        CpuLocal {
+            storage: ManuallyDrop::into_inner(guard.slot.take().unwrap().storage),
             phantom: PhantomData,
         }
     }
 }
 
+impl<T> CpuLocal<T, DynamicStorage<T>> {
+    /// Drops all per-CPU values before calling `release` on the reserved slot.
+    ///
+    /// If a destructor unwinds, the guard drops the remaining values
+    /// and still calls `release`.
+    pub fn drop_values(self, release: impl FnMut(DynCpuLocalSlot<T>)) {
+        let mut guard = SlotGuard {
+            slot: Some(DynCpuLocalSlot {
+                storage: ManuallyDrop::new(self.storage),
+            }),
+            live: 0..num_cpus() as u32,
+            release,
+        };
+        guard.drop_remaining();
+    }
+}
+
 const CHUNK_SIZE: usize = PAGE_SIZE;
 
-/// Footer metadata to describe a `SSTable`.
+/// Frame metadata for pages reserved for CPU-local slots.
 #[derive(Clone, Copy, Debug)]
 struct DynCpuLocalMeta;
 crate::impl_frame_meta_for!(DynCpuLocalMeta);
@@ -133,7 +177,9 @@ pub struct DynCpuLocalChunk<const ITEM_SIZE: usize> {
 }
 
 impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
-    /// Creates a new dynamically-allocated CPU-local chunk.
+    /// Creates a new dynamically allocated CPU-local chunk.
+    ///
+    /// Returns [`Error::NoMemory`] if the pages or the bitmap cannot be allocated.
     pub fn new() -> Result<Self> {
         let total_chunk_size = CHUNK_SIZE * num_cpus();
         let segment = FrameAllocOptions::new()
@@ -143,9 +189,18 @@ impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
         let num_items = CHUNK_SIZE / ITEM_SIZE;
         const { assert!(CHUNK_SIZE.is_multiple_of(ITEM_SIZE)) };
 
+        let num_words = num_items.div_ceil(usize::BITS as usize);
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(num_words)
+            .map_err(|_| Error::NoMemory)?;
+        words.resize(num_words, 0);
+        let mut bitmap = BitVec::from_vec(words);
+        bitmap.truncate(num_items);
+
         Ok(Self {
             segment: ManuallyDrop::new(segment),
-            bitmap: bitvec![0; num_items],
+            bitmap,
         })
     }
 
@@ -155,40 +210,41 @@ impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
     }
 
     /// Allocates a CPU-local object from the chunk, and
-    /// initializes it with `init_values`.
+    /// initializes it with `init`.
     ///
     /// Returns `None` if the chunk is full.
     pub fn alloc<T>(
         &mut self,
-        init_values: &mut impl FnMut(CpuId) -> T,
+        init: &mut impl FnMut(CpuId) -> T,
     ) -> Option<CpuLocal<T, DynamicStorage<T>>> {
+        let slot = self.reserve()?;
+        Some(slot.init(init, |slot| assert!(self.try_release(slot).is_ok())))
+    }
+
+    /// Reserves a slot without invoking the initializer.
+    ///
+    /// Returns `None` if the chunk is full.
+    pub fn reserve<T>(&mut self) -> Option<DynCpuLocalSlot<T>> {
         assert!(ITEM_SIZE.is_power_of_two());
         assert!(size_of::<T>() <= ITEM_SIZE);
         assert!(align_of::<T>() <= ITEM_SIZE);
 
         let index = self.bitmap.first_zero()?;
         self.bitmap.set(index, true);
-        // SAFETY:
-        //  - `index` refers to an available position in the chunk
-        //    for allocating a new CPU-local object.
-        //  - We have checked the size and alignment requirement
-        //    for `T` above.
-        unsafe {
-            let vaddr = self.start_vaddr() + index * ITEM_SIZE;
-            Some(CpuLocal::__new_dynamic(vaddr as *mut T, init_values))
-        }
+        let vaddr = self.start_vaddr() + index * ITEM_SIZE;
+        let storage = DynamicStorage(NonNull::new(vaddr as *mut T).unwrap());
+        Some(DynCpuLocalSlot {
+            storage: ManuallyDrop::new(storage),
+        })
     }
 
     /// Gets the index of a dynamically-allocated CPU-local object
     /// within the chunk.
     ///
     /// Returns `None` if the object does not belong to the chunk.
-    fn get_item_index<T>(&mut self, cpu_local: &CpuLocal<T, DynamicStorage<T>>) -> Option<usize> {
-        let vaddr = cpu_local.storage.0.as_ptr() as Vaddr;
-        let start_vaddr = self.start_vaddr();
-
-        let offset = vaddr.checked_sub(start_vaddr)?;
-        if offset > CHUNK_SIZE {
+    fn get_item_index(&self, vaddr: Vaddr) -> Option<usize> {
+        let offset = vaddr.checked_sub(self.start_vaddr())?;
+        if offset >= CHUNK_SIZE {
             return None;
         }
 
@@ -202,32 +258,25 @@ impl<const ITEM_SIZE: usize> DynCpuLocalChunk<ITEM_SIZE> {
     /// Returns `Err(cpu_local)` if the object does not belong to this chunk.
     pub fn try_dealloc<T>(
         &mut self,
-        mut cpu_local: CpuLocal<T, DynamicStorage<T>>,
+        cpu_local: CpuLocal<T, DynamicStorage<T>>,
     ) -> Result<(), CpuLocal<T, DynamicStorage<T>>> {
-        let Some(index) = self.get_item_index(&cpu_local) else {
+        let vaddr = cpu_local.storage.0.as_ptr() as Vaddr;
+        let Some(index) = self.get_item_index(vaddr) else {
             return Err(cpu_local);
         };
 
+        cpu_local.drop_values(|_| self.bitmap.set(index, false));
+        Ok(())
+    }
+
+    /// Returns an uninitialized slot to this chunk.
+    ///
+    /// Returns the reservation unchanged if it belongs to another chunk.
+    pub fn try_release<T>(&mut self, slot: DynCpuLocalSlot<T>) -> Result<(), DynCpuLocalSlot<T>> {
+        let Some(index) = self.get_item_index(slot.storage.0.as_ptr() as Vaddr) else {
+            return Err(slot);
+        };
         self.bitmap.set(index, false);
-        for cpu in all_cpus() {
-            let ptr = cpu_local.storage.get_mut_ptr_on_target(cpu);
-            // SAFETY:
-            //  - `ptr` is valid for both reads and writes, because:
-            //    - The pointer of the CPU-local object on `cpu` is
-            //      non-null and dereferenceable.
-            //    - We can mutably borrow the CPU-local object on `cpu`
-            //      because we have the exclusive access to `cpu_local`.
-            //  - The pointer of the CPU-local object is properly aligned.
-            //  - The pointer of the CPU-local object points to a valid
-            //    instance of `T`.
-            //  - After the deallocation, no one will access the
-            //    dropped CPU-local object, since we explicitly forget
-            //    the `cpu_local`.
-            unsafe {
-                core::ptr::drop_in_place(ptr);
-            }
-        }
-        let _ = ManuallyDrop::new(cpu_local);
         Ok(())
     }
 
@@ -253,5 +302,61 @@ impl<const ITEM_SIZE: usize> Drop for DynCpuLocalChunk<ITEM_SIZE> {
             // Leak the `segment` and panic.
             panic!("Dropping `DynCpuLocalChunk` while some CPU-local objects are still alive");
         }
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd_macros::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn release_slot_on_unwind() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct Value(bool);
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+                assert!(!self.0, "destructor failed");
+            }
+        }
+
+        let mut chunk = DynCpuLocalChunk::<8>::new().unwrap();
+        let result = crate::panic::catch_unwind(|| {
+            chunk
+                .alloc(&mut |cpu| {
+                    assert_ne!(cpu.as_usize(), num_cpus() - 1, "initializer failed");
+                    Value(false)
+                })
+                .unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(DROPS.swap(0, Ordering::Relaxed), num_cpus() - 1);
+        assert!(chunk.is_empty());
+
+        let values = chunk.alloc(&mut |cpu| Value(cpu == CpuId::bsp())).unwrap();
+        let result = crate::panic::catch_unwind(|| chunk.try_dealloc(values).unwrap());
+        assert!(result.is_err());
+        assert_eq!(DROPS.load(Ordering::Relaxed), num_cpus());
+        assert!(chunk.is_empty());
+    }
+
+    #[ktest]
+    fn chunk_excludes_next_page() {
+        const ITEM_SIZE: usize = 8;
+        let chunk = DynCpuLocalChunk::<ITEM_SIZE>::new().unwrap();
+        let start = chunk.start_vaddr();
+        assert_eq!(chunk.get_item_index(start), Some(0));
+        assert_eq!(
+            chunk.get_item_index(start + CHUNK_SIZE - ITEM_SIZE),
+            Some(CHUNK_SIZE / ITEM_SIZE - 1)
+        );
+        assert_eq!(chunk.get_item_index(start + CHUNK_SIZE), None);
     }
 }
