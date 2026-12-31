@@ -50,7 +50,7 @@ use core::{alloc::Layout, ops::Deref};
 use align_ext::AlignExt;
 pub use cell::CpuLocalCell;
 pub(crate) use cell::CpuLocalPtr;
-pub use dyn_cpu_local::DynCpuLocalChunk;
+pub use dyn_cpu_local::{DynCpuLocalChunk, DynCpuLocalSlot};
 use spin::Once;
 use static_cpu_local::StaticStorage;
 pub use storage::{AnyStorage, CpuLocal, DynamicCpuLocal};

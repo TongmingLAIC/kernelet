@@ -3,7 +3,8 @@
 //! CPU-local storage for virtual CPUs.
 //!
 //! Each carrier holds a relocated copy of the static cell template.
-//! Static objects use indexed slots. Dynamic objects share OSTD's page layout.
+//! Static objects use indexed slots.
+//! Dynamic objects share OSTD's page layout.
 
 #[path = "../../../../ostd/src/cpu/local/dyn_cpu_local.rs"]
 mod dyn_cpu_local;
@@ -12,7 +13,7 @@ mod storage;
 
 use core::{any::TypeId, cell::UnsafeCell, marker::PhantomData};
 
-pub use dyn_cpu_local::DynCpuLocalChunk;
+pub use dyn_cpu_local::{DynCpuLocalChunk, DynCpuLocalSlot};
 pub use storage::{AnyStorage, DynamicCpuLocal};
 
 use super::{CpuId, MAX_CPUS, PinCurrentCpu};

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Storage and shared access for CPU-local objects.
+//!
+//! [`CpuLocal`] uses [`AnyStorage`] to locate each CPU's value.
+//! OSTD and vOSTD share the [`DynamicCpuLocal`] handle and remote access.
+//! Each parent module implements local access with its own CPU pinning
+//! and static storage rules.
 
 use core::marker::PhantomData;
 
@@ -18,10 +23,9 @@ pub type DynamicCpuLocal<T> = CpuLocal<T, DynamicStorage<T>>;
 ///
 /// # Safety
 ///
-/// Each pointer must refer to the requested CPU's distinct, properly aligned
-/// slot. Once initialized, its value must remain valid for the lifetime of
-/// a shared borrow. The lookup itself must be safe to perform concurrently,
-/// even when `T` is only `Send`.
+/// Each pointer must refer to a distinct, properly aligned slot for the requested CPU.
+/// Once initialized, its value must remain valid for the lifetime of a shared borrow.
+/// Concurrent lookups must be safe even when `T` is only `Send`.
 pub unsafe trait AnyStorage<T> {
     /// Gets the `const` pointer for the object on the current CPU.
     fn get_ptr_on_current(&self, guard: &DisabledLocalIrqGuard) -> *const T;
@@ -32,11 +36,9 @@ pub unsafe trait AnyStorage<T> {
 
 /// A CPU-local variable for type `T`, backed by a storage of type `S`.
 ///
-/// CPU-local objects are instantiated once per CPU core. They can be shared to
-/// other cores. In the context of a preemptible kernel task, when holding the
-/// reference to the inner object, the object is always the one in the original
-/// core (when the reference is created), no matter which core the code is
-/// currently running on.
+/// Each CPU has its own instance of `T`.
+/// A reference continues to point to the original CPU's instance
+/// even if the task migrates to another CPU.
 pub struct CpuLocal<T, S: AnyStorage<T>> {
     pub(super) storage: S,
     pub(super) phantom: PhantomData<T>,
