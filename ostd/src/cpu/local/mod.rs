@@ -41,18 +41,19 @@
 mod cell;
 mod dyn_cpu_local;
 mod static_cpu_local;
+mod storage;
 
 pub(crate) mod single_instr;
 
-use core::{alloc::Layout, marker::PhantomData, ops::Deref};
+use core::{alloc::Layout, ops::Deref};
 
 use align_ext::AlignExt;
 pub use cell::CpuLocalCell;
 pub(crate) use cell::CpuLocalPtr;
 pub use dyn_cpu_local::DynCpuLocalChunk;
-use dyn_cpu_local::DynamicStorage;
 use spin::Once;
 use static_cpu_local::StaticStorage;
+pub use storage::{AnyStorage, CpuLocal, DynamicCpuLocal};
 
 use super::CpuId;
 use crate::{
@@ -61,9 +62,6 @@ use crate::{
     util::id_set::Id,
 };
 
-/// Dynamically-allocated CPU-local objects.
-pub type DynamicCpuLocal<T> = CpuLocal<T, DynamicStorage<T>>;
-
 /// Statically-allocated CPU-local objects.
 pub type StaticCpuLocal<T> = CpuLocal<T, StaticStorage<T>>;
 
@@ -71,36 +69,6 @@ pub type StaticCpuLocal<T> = CpuLocal<T, StaticStorage<T>>;
 unsafe extern "C" {
     fn __cpu_local_start();
     fn __cpu_local_end();
-}
-
-/// A trait to abstract any type that can be used as a slot for a CPU-local
-/// variable of type `T`.
-///
-/// Each slot provides the memory space for storing `num_cpus` instances
-/// of type `T`.
-///
-/// # Safety
-///
-/// The implementor must ensure that the returned pointer refers to the
-/// variable on the correct CPU.
-pub unsafe trait AnyStorage<T> {
-    /// Gets the `const` pointer for the object on the current CPU.
-    fn get_ptr_on_current(&self, guard: &DisabledLocalIrqGuard) -> *const T;
-
-    /// Gets the `const` pointer for the object on a target CPU.
-    fn get_ptr_on_target(&self, cpu: CpuId) -> *const T;
-}
-
-/// A CPU-local variable for type `T`, backed by a storage of type `S`.
-///
-/// CPU-local objects are instantiated once per CPU core. They can be shared to
-/// other cores. In the context of a preemptible kernel task, when holding the
-/// reference to the inner object, the object is always the one in the original
-/// core (when the reference is created), no matter which core the code is
-/// currently running on.
-pub struct CpuLocal<T, S: AnyStorage<T>> {
-    storage: S,
-    phantom: PhantomData<T>,
 }
 
 impl<T: 'static, S: AnyStorage<T>> CpuLocal<T, S> {
@@ -117,20 +85,6 @@ impl<T: 'static, S: AnyStorage<T>> CpuLocal<T, S> {
             cpu_local: self,
             guard,
         }
-    }
-}
-
-impl<T: 'static + Sync, S: AnyStorage<T>> CpuLocal<T, S> {
-    /// Gets access to the CPU-local value on a specific CPU.
-    ///
-    /// This allows the caller to access CPU-local data from a remote CPU,
-    /// so the data type must be `Sync`.
-    pub fn get_on_cpu(&self, target_cpu_id: CpuId) -> &T {
-        let ptr = self.storage.get_ptr_on_target(target_cpu_id);
-        // SAFETY: `ptr` represents CPU-local data on a remote CPU. It
-        // contains valid data, the type is `Sync`, and no one will mutably
-        // borrow it, so creating an immutable borrow here is valid.
-        unsafe { &*ptr }
     }
 }
 
@@ -165,23 +119,6 @@ impl<'a, T: 'static, S: AnyStorage<T>> Deref for CpuLocalDerefGuard<'a, T, S> {
         self.deref_target()
     }
 }
-
-// SAFETY: Although multiple tasks may access the inner value `T` of a CPU-local
-// variable at different times, only one task can access it at any given moment.
-// We guarantee it by disabling the reference to the inner value, or turning off
-// preemptions when creating the reference. Therefore, if `T` is `Send`, marking
-// `CpuLocal<T, S>` with `Sync` and `Send` only safely transfer ownership of the
-// entire `T` instance between tasks.
-unsafe impl<T: Send + 'static, S: AnyStorage<T>> Sync for CpuLocal<T, S> {}
-unsafe impl<T: Send + 'static> Send for CpuLocal<T, DynamicStorage<T>> {}
-
-// Implement `!Copy` and `!Clone` for `CpuLocal` to ensure memory safety:
-// - Prevent valid instances of `CpuLocal<T, StaticStorage<T>>` from being copied
-//   to any memory areas outside the `.cpu_local` section.
-// - Prevent multiple valid instances of `CpuLocal<T, DynamicStorage<T>>` from
-//   referring to the same CPU-local object, avoiding double deallocation.
-impl<T: 'static, S: AnyStorage<T>> !Copy for CpuLocal<T, S> {}
-impl<T: 'static, S: AnyStorage<T>> !Clone for CpuLocal<T, S> {}
 
 /// The static CPU-local areas for APs.
 static CPU_LOCAL_STORAGES: Once<&'static [Paddr]> = Once::new();
